@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "seed": 134,
+  "streams": [
+    {
+      "flow": "ctl",
+      "first_sequence": 1,
+      "count": 4,
+      "mark": 46,
+      "payload_bytes": 396
+    },
+    {
+      "flow": "voice_a",
+      "first_sequence": 1,
+      "count": 4,
+      "mark": 10,
+      "payload_bytes": 450
+    },
+    {
+      "flow": "bulk_a",
+      "first_sequence": 1,
+      "count": 4,
+      "mark": 0,
+      "payload_bytes": 950
+    }
+  ]
+}

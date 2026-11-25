@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "start": "2026-11-25T12:00:00Z",
+  "actions": [
+    {
+      "op": "admit",
+      "first": 0,
+      "count": 12
+    },
+    {
+      "op": "pump",
+      "budget": 20
+    },
+    {
+      "op": "pause"
+    },
+    {
+      "op": "advance",
+      "ms": 3000
+    },
+    {
+      "op": "reload",
+      "config": "slower",
+      "expect_generation": 1
+    },
+    {
+      "op": "admit",
+      "first": 12,
+      "count": 1
+    },
+    {
+      "op": "pump",
+      "budget": 20
+    },
+    {
+      "op": "resume"
+    },
+    {
+      "op": "drain",
+      "budget": 100,
+      "ms": 10000
+    }
+  ]
+}

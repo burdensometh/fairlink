@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "default_class": "bulk",
+  "global_queue": {
+    "packets": 64,
+    "bytes": 65536
+  },
+  "root": {
+    "bytes_per_second": 6000,
+    "burst_bytes": 1220
+  },
+  "groups": [
+    {
+      "name": "latency",
+      "rate": {
+        "bytes_per_second": 16000,
+        "burst_bytes": 1220
+      }
+    },
+    {
+      "name": "data",
+      "rate": {
+        "bytes_per_second": 12000,
+        "burst_bytes": 1220
+      }
+    }
+  ],
+  "classes": [
+    {
+      "name": "voice",
+      "group": "latency",
+      "priority": "regular",
+      "rate": {
+        "bytes_per_second": 16000,
+        "burst_bytes": 1220
+      },
+      "queue": {
+        "limits": {
+          "packets": 8,
+          "bytes": 9760
+        },
+        "overflow": "backpressure"
+      },
+      "quantum": 1024
+    },
+    {
+      "name": "bulk",
+      "group": "data",
+      "priority": "regular",
+      "rate": {
+        "bytes_per_second": 12000,
+        "burst_bytes": 1220
+      },
+      "queue": {
+        "limits": {
+          "packets": 2,
+          "bytes": 2440
+        },
+        "overflow": "drop-head"
+      },
+      "quantum": 512
+    },
+    {
+      "name": "signal",
+      "group": "latency",
+      "priority": "control",
+      "rate": {
+        "bytes_per_second": 16000,
+        "burst_bytes": 1220
+      },
+      "queue": {
+        "limits": {
+          "packets": 8,
+          "bytes": 9760
+        },
+        "overflow": "drop-tail"
+      },
+      "quantum": 512
+    }
+  ],
+  "rules": [
+    {
+      "mark": 46,
+      "class": "signal"
+    },
+    {
+      "prefix": "mixed",
+      "mark": 14,
+      "class": "voice"
+    },
+    {
+      "prefix": "voice",
+      "class": "voice"
+    }
+  ],
+  "scheduler": {
+    "control_burst_bytes": 1220,
+    "retry_limit": 2,
+    "retry_delay_ms": 8,
+    "batch_size": 32
+  },
+  "admission_wait_ms": 50
+}

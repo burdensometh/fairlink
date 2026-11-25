@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "seed": 135,
+  "streams": [
+    {
+      "flow": "mixed",
+      "first_sequence": 1,
+      "count": 1,
+      "mark": 14,
+      "payload_bytes": 652
+    }
+  ]
+}

@@ -85,3 +85,50 @@ func TestRetryPreservesOrderAndReloadChecksBacklog(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestEnqueueSnapshotsClassDSCP(t *testing.T) {
+	policy := Policy{Limits: Limits{Packets: 4, Bytes: 400}, Overflow: Backpressure}
+	q, err := New(Limits{Packets: 8, Bytes: 800}, map[string]Policy{"a": policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	match := classify.Match{
+		Class:      classify.FlowClass{Name: "a", Group: "g", Priority: classify.Regular, DSCP: 46},
+		Generation: 1, EgressDSCP: 46,
+	}
+	verdict, err := q.Enqueue(classify.PacketEnvelope{Flow: "a", Sequence: 1, Body: []byte{1}}, match, time.Now())
+	if err != nil || verdict.Reason != Admitted {
+		t.Fatalf("enqueue: %+v %v", verdict, err)
+	}
+	slot, found := q.Peek("a")
+	if !found {
+		t.Fatal("queued slot missing")
+	}
+	if slot.Packet.EgressDSCP != 46 {
+		t.Fatalf("queued packet DSCP = %d, want 46", slot.Packet.EgressDSCP)
+	}
+	// Retrying the same head must preserve the mark captured at enqueue.
+	if _, err := q.Retry("a", slot.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if retried, _ := q.Peek("a"); retried.Packet.EgressDSCP != 46 {
+		t.Fatalf("retry changed DSCP to %d", retried.Packet.EgressDSCP)
+	}
+
+	// A new generation changes the egress mark; the already-queued packet keeps
+	// its snapshot while a new arrival takes the current match value.
+	nextMatch := match
+	nextMatch.Generation = 2
+	nextMatch.EgressDSCP = 8
+	if _, err := q.Enqueue(classify.PacketEnvelope{Flow: "a", Sequence: 2, Body: []byte{2}}, nextMatch, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := q.Finish("a", slot.ID)
+	if first.Packet.EgressDSCP != 46 {
+		t.Fatalf("old generation packet changed to DSCP %d", first.Packet.EgressDSCP)
+	}
+	second, found := q.Peek("a")
+	if !found || second.Packet.EgressDSCP != 8 {
+		t.Fatalf("new generation packet DSCP = %d, want 8", second.Packet.EgressDSCP)
+	}
+}

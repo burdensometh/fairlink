@@ -10,6 +10,8 @@ const (
 	MaxBodyBytes   = 1172
 	MaxPacketBytes = HeaderBytes + 32 + MaxBodyBytes
 	MaxMark        = 63
+	// MaxDSCP is the six-bit differentiated services codepoint range.
+	MaxDSCP = 63
 )
 
 type Mark uint8
@@ -18,7 +20,11 @@ type PacketEnvelope struct {
 	Flow     string
 	Sequence uint64
 	Mark     Mark
-	Body     []byte
+	// EgressDSCP carries the class DSCP captured at enqueue time. It is not
+	// part of the v1 wire frame; the egress socket applies it to the IPv4
+	// header of this datagram only. Zero means the default service marking.
+	EgressDSCP uint8
+	Body       []byte
 }
 
 // Size is the number of bytes charged to the shaper, including the Fairlink
@@ -68,6 +74,9 @@ type FlowClass struct {
 	Name     string   `json:"name"`
 	Group    string   `json:"group"`
 	Priority Priority `json:"priority"`
+	// DSCP is the optional six-bit IPv4 egress mark applied to datagrams that
+	// join this class. It is omitted for the default (zero) marking.
+	DSCP uint8 `json:"dscp,omitempty"`
 }
 
 func (c FlowClass) Validate() error {
@@ -77,7 +86,18 @@ func (c FlowClass) Validate() error {
 	if c.Priority != Regular && c.Priority != Control {
 		return fmt.Errorf("invalid priority %q for class %q", c.Priority, c.Name)
 	}
+	if c.DSCP > MaxDSCP {
+		return fmt.Errorf("invalid dscp %d for class %q", c.DSCP, c.Name)
+	}
 	return nil
+}
+
+// SameIdentity reports whether two class definitions share the routing and
+// scheduling identity that must stay fixed while a class holds a backlog. The
+// optional DSCP mark is excluded: it is snapshotted per datagram at enqueue
+// time, so a generation may change it without disturbing queued packets.
+func (c FlowClass) SameIdentity(other FlowClass) bool {
+	return c.Name == other.Name && c.Group == other.Group && c.Priority == other.Priority
 }
 
 type Rule struct {
@@ -108,6 +128,10 @@ type Match struct {
 	Class      FlowClass `json:"class"`
 	Generation uint64    `json:"generation"`
 	Rule       int       `json:"rule"`
+	// EgressDSCP is the class DSCP captured for this match. It is stored
+	// separately from Class so that a later generation changing only the mark
+	// cannot alter an already queued datagram.
+	EgressDSCP uint8 `json:"egress_dscp,omitempty"`
 }
 
 const DefaultRule = -1

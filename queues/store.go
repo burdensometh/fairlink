@@ -93,7 +93,11 @@ func (s *Store) Enqueue(p classify.PacketEnvelope, match classify.Match, now tim
 	}
 
 	s.nextID++
-	slot := QueueSlot{ID: s.nextID, Packet: p.Clone(), Match: match, QueuedAt: now}
+	// The egress mark is snapshotted from the match as it exists at enqueue
+	// time, so later configuration generations cannot change a queued packet.
+	queued := p.Clone()
+	queued.EgressDSCP = match.EgressDSCP
+	slot := QueueSlot{ID: s.nextID, Packet: queued, Match: match, QueuedAt: now}
 	queue.ring.push(slot)
 	queue.bytes += size
 	s.packets++

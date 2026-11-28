@@ -81,7 +81,7 @@ func configure(old *Scheduler, classes []Class, options Options) (*Scheduler, er
 		state := &classState{spec: class}
 		if old != nil {
 			previous := old.classes[name]
-			if previous != nil && previous.spec.FlowClass == class.FlowClass {
+			if previous != nil && previous.spec.FlowClass.SameIdentity(class.FlowClass) {
 				state.deficit = min(previous.deficit, class.Quantum+classify.MaxPacketBytes)
 				state.credited = previous.credited
 			}

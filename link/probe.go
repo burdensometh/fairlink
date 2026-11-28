@@ -16,6 +16,7 @@ type Observation struct {
 	Flow     string    `json:"flow"`
 	Sequence uint64    `json:"sequence"`
 	Mark     uint8     `json:"mark"`
+	DSCP     uint8     `json:"dscp"`
 	Bytes    int       `json:"bytes"`
 	Digest   string    `json:"payload_sha256"`
 	At       time.Time `json:"at"`
@@ -121,7 +122,7 @@ func (p *Probe) Record(event ReceiveEvent) {
 		return
 	}
 	p.report.Events = append(p.report.Events, Observation{
-		Flow: packet.Flow, Sequence: packet.Sequence, Mark: uint8(packet.Mark),
+		Flow: packet.Flow, Sequence: packet.Sequence, Mark: uint8(packet.Mark), DSCP: event.DSCP,
 		Bytes: event.Bytes, Digest: PayloadDigest(packet.Body),
 		At: at, OffsetNS: at.Sub(*p.report.FirstAt).Nanoseconds(),
 	})

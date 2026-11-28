@@ -116,7 +116,9 @@ func compareRoute(classA string, ruleA int, classB string, ruleB int) int {
 }
 
 func recordTransition(changes map[transition]RouteChange, before, after classify.Match, size int) {
-	if before.Class == after.Class && before.Rule == after.Rule {
+	// A change limited to the egress DSCP is not a routing change: the datagram
+	// still lands in the same class through the same rule.
+	if before.Class.SameIdentity(after.Class) && before.Rule == after.Rule {
 		return
 	}
 	key := transition{

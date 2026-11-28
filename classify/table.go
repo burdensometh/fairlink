@@ -76,8 +76,8 @@ func Compile(generation uint64, classes []FlowClass, rules []Rule, fallback stri
 func (t *Table) Lookup(packet PacketEnvelope) Match {
 	for i, entry := range t.rules {
 		if entry.rule.matches(packet) {
-			return Match{Class: entry.class, Generation: t.generation, Rule: i}
+			return Match{Class: entry.class, Generation: t.generation, Rule: i, EgressDSCP: entry.class.DSCP}
 		}
 	}
-	return Match{Class: t.fallback, Generation: t.generation, Rule: DefaultRule}
+	return Match{Class: t.fallback, Generation: t.generation, Rule: DefaultRule, EgressDSCP: t.fallback.DSCP}
 }

@@ -26,8 +26,9 @@ func (e *Engine) Reload(config Config, expected uint64) (uint64, error) {
 	}
 	for _, entry := range e.current.config.Classes {
 		name := entry.Name
-		if e.queues.Pending(name) && next.byName[name] != entry.FlowClass {
-			return e.generation, fmt.Errorf("%w: class %q cannot change group or priority", ErrBacklog, name)
+		nextClass, found := next.byName[name]
+		if e.queues.Pending(name) && found && !nextClass.SameIdentity(entry.FlowClass) {
+			return e.generation, fmt.Errorf("%w: class %q cannot change group or priority while backlogged", ErrBacklog, name)
 		}
 	}
 	if err := e.queues.CanReconfigure(config.GlobalQueue, next.policies); err != nil {

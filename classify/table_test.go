@@ -51,3 +51,30 @@ func TestRejectDuplicateSelector(t *testing.T) {
 		t.Fatal("duplicate selector accepted")
 	}
 }
+
+func TestClassDSCPValidationAndLookupCarriesMark(t *testing.T) {
+	marked := FlowClass{Name: "voice", Group: "root", Priority: Regular, DSCP: 46}
+	plain := FlowClass{Name: "bulk", Group: "root", Priority: Regular}
+	table, err := Compile(3, []FlowClass{marked, plain}, nil, "bulk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := table.Lookup(PacketEnvelope{Flow: "anything"}); got.Class.DSCP != 0 {
+		t.Fatalf("default class should carry no DSCP, got %d", got.Class.DSCP)
+	}
+	withRule, err := Compile(3,
+		[]FlowClass{marked, plain},
+		[]Rule{{Prefix: "voice", Class: "voice"}}, "bulk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	match := withRule.Lookup(PacketEnvelope{Flow: "voice-9"})
+	if match.Class.Name != "voice" || match.Class.DSCP != 46 {
+		t.Fatalf("matched class lost its DSCP: %+v", match)
+	}
+
+	invalid := FlowClass{Name: "bad", Group: "root", Priority: Regular, DSCP: MaxDSCP + 1}
+	if _, err := Compile(1, []FlowClass{invalid}, nil, "bad"); err == nil {
+		t.Fatal("DSCP above six bits accepted")
+	}
+}

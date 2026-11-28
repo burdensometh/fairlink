@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,6 +45,165 @@ func packet(flow string, mark classify.Mark, sequence uint64) classify.PacketEnv
 
 func acceptInMemory(_ context.Context, packet classify.PacketEnvelope) link.LinkFeedback {
 	return link.LinkFeedback{Status: link.Accepted, Bytes: packet.Size()}
+}
+
+// recordingSender keeps every datagram the engine attempted, in dispatch order.
+type recordingSender struct {
+	mu     sync.Mutex
+	frames []classify.PacketEnvelope
+	fail   int
+}
+
+func (s *recordingSender) Send(_ context.Context, packet classify.PacketEnvelope) link.LinkFeedback {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.frames = append(s.frames, packet)
+	if s.fail > 0 {
+		s.fail--
+		return link.LinkFeedback{Status: link.Retryable, Reason: "write-failed"}
+	}
+	return link.LinkFeedback{Status: link.Accepted, Bytes: packet.Size()}
+}
+
+func withClassDSCP(config control.Config, values map[string]uint8) control.Config {
+	for i := range config.Classes {
+		if dscp, ok := values[config.Classes[i].Name]; ok {
+			config.Classes[i].DSCP = dscp
+		}
+	}
+	return config
+}
+
+func TestDSCPSnapshottedAtEnqueueAcrossReloadAndRetry(t *testing.T) {
+	start := time.Unix(7, 0)
+	clock := pacer.NewManualClock(start)
+	initial := withClassDSCP(baseline(t), map[string]uint8{"voice": 46, "bulk": 8})
+	sender := &recordingSender{}
+	engine, err := control.NewEngine(initial, clock, sender, control.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Two classes backlog before the generation change: voice -> DSCP 46, bulk -> DSCP 8.
+	voiceOld := add(t, engine, packet("voice-1", 1, 100))
+	bulkOld := add(t, engine, packet("bulk-1", 1, 101))
+	if voiceOld.Match.EgressDSCP != 46 || bulkOld.Match.EgressDSCP != 8 {
+		t.Fatalf("admission did not snapshot class DSCP: %+v %+v", voiceOld.Match, bulkOld.Match)
+	}
+
+	// Reload changes only the marks. Existing backlog keeps its snapshot.
+	next := withClassDSCP(replacement(t), map[string]uint8{"voice": 32, "bulk": 0})
+	if generation, err := engine.Reload(next, 1); err != nil || generation != 2 {
+		t.Fatalf("reload: %d %v", generation, err)
+	}
+	voiceNew := add(t, engine, packet("voice-2", 1, 102))
+	bulkNew := add(t, engine, packet("bulk-2", 1, 103))
+	if voiceNew.Match.Generation != 2 || voiceNew.Match.EgressDSCP != 32 ||
+		bulkNew.Match.Class.Name != "bulk" || bulkNew.Match.EgressDSCP != 0 {
+		t.Fatalf("new generation marks wrong: %+v %+v", voiceNew.Match, bulkNew.Match)
+	}
+
+	// Fail the first dispatch regardless of which class the scheduler picked,
+	// then let its retry succeed after the retry delay.
+	sender.fail = 1
+	first := step(t, engine, control.Retried)
+	if first.Feedback == nil || first.Feedback.Status != link.Retryable {
+		t.Fatalf("expected a retryable failure, got %+v", first.Feedback)
+	}
+	if _, err := clock.Advance(initial.Scheduler.RetryDelay(1) + time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drain all four queued datagrams. The scheduler interleaves classes, but
+	// every datagram must carry the mark its class had at its enqueue time.
+	for range 4 {
+		step(t, engine, control.Sent)
+	}
+
+	// Expected per-sequence mark: generation-1 packets keep 46/8, generation-2
+	// packets take the new 32 and the unmarked default 0.
+	wantBySequence := map[uint64]uint8{100: 46, 101: 8, 102: 32, 103: 0}
+	attempts := map[uint64]int{}
+	for _, frame := range sender.frames {
+		want, ok := wantBySequence[frame.Sequence]
+		if !ok {
+			t.Fatalf("unexpected dispatched sequence %d", frame.Sequence)
+		}
+		if frame.EgressDSCP != want {
+			t.Errorf("sequence %d DSCP = %d, want %d", frame.Sequence, frame.EgressDSCP, want)
+		}
+		attempts[frame.Sequence]++
+	}
+	// Exactly one datagram was retried (two attempts); the other three once.
+	if len(sender.frames) != 5 || len(attempts) != 4 {
+		t.Fatalf("attempt tracking wrong: %v over %v frames", attempts, sender.frames)
+	}
+	retried := uint64(0)
+	for sequence, n := range attempts {
+		if n == 2 {
+			retried = sequence
+		} else if n != 1 {
+			t.Fatalf("sequence %d attempted %d times", sequence, n)
+		}
+	}
+	if retried == 0 {
+		t.Fatalf("no retried datagram found: %v", attempts)
+	}
+	// Both attempts of the retried datagram carry its original enqueue mark.
+	var marks []uint8
+	for _, frame := range sender.frames {
+		if frame.Sequence == retried {
+			marks = append(marks, frame.EgressDSCP)
+		}
+	}
+	if len(marks) != 2 || marks[0] != marks[1] {
+		t.Fatalf("retry of sequence %d changed its mark: %v", retried, marks)
+	}
+
+	// Wire frames, byte accounting and shaping debits are untouched by marking.
+	snapshot := engine.Snapshot()
+	if err := snapshot.Audit(); err != nil {
+		t.Fatalf("accounting after marked dispatch: %v", err)
+	}
+	if snapshot.Totals.Sent.Packets != 4 || snapshot.Totals.Retries != 1 {
+		t.Fatalf("unexpected traffic totals: %+v", snapshot.Totals)
+	}
+	for _, frame := range sender.frames {
+		if frame.Size() == 0 {
+			t.Fatal("marked frame lost its payload")
+		}
+	}
+}
+
+func TestReloadAllowsDSCPChangeButRejectsIdentityChangeWithBacklog(t *testing.T) {
+	initial := withClassDSCP(baseline(t), map[string]uint8{"voice": 46})
+	engine, err := control.NewEngine(initial, pacer.WallClock{}, link.SendFunc(acceptInMemory), control.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := add(t, engine, packet("voice-1", 1, 1))
+
+	// Changing only the DSCP while backlogged is allowed: the queued packet
+	// keeps its snapshot and new admissions take the new mark.
+	remarked := withClassDSCP(baseline(t), map[string]uint8{"voice": 8})
+	if _, err := engine.Reload(remarked, 1); err != nil {
+		t.Fatalf("DSCP-only change with backlog should reload: %v", err)
+	}
+	fresh := add(t, engine, packet("voice-2", 1, 2))
+	if fresh.Match.EgressDSCP != 8 || old.Match.EgressDSCP != 46 {
+		t.Fatalf("generation marks not isolated: old=%d new=%d", old.Match.EgressDSCP, fresh.Match.EgressDSCP)
+	}
+
+	// A structural identity change (the group) still conflicts with backlog.
+	restructured := remarked
+	for i := range restructured.Classes {
+		if restructured.Classes[i].Name == "voice" {
+			restructured.Classes[i].Group = "data"
+		}
+	}
+	if _, err := engine.Reload(restructured, 2); !errors.Is(err, control.ErrBacklog) {
+		t.Fatalf("group change with backlog should conflict, got %v", err)
+	}
 }
 
 func add(t *testing.T, engine *control.Engine, packet classify.PacketEnvelope) control.Admission {
@@ -240,6 +400,74 @@ func TestRealServiceAndIndependentCapture(t *testing.T) {
 	verified, err := control.Reconcile(service.Engine.History(0, 10), report)
 	if err != nil || !verified.Equal() || verified.Matched.Packets != 2 {
 		t.Fatalf("reconcile: %+v %v", verified, err)
+	}
+}
+
+func TestRealServiceMarksDSCPPerClass(t *testing.T) {
+	config := withClassDSCP(baseline(t), map[string]uint8{"voice": 46, "bulk": 8})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	probe, err := link.ListenUDP("127.0.0.1:0")
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	service, err := control.OpenService(config, control.ServiceOptions{
+		Ingress: "127.0.0.1:0", HTTP: "127.0.0.1:0", Egress: probe.Addr(),
+		WriteTimeout: 100 * time.Millisecond, DrainTimeout: time.Second,
+	}, control.Hooks{})
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- service.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	writer, err := link.DialUDP(service.Endpoints().Ingress, 100*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+
+	// Two voice datagrams (DSCP 46) and two default/bulk datagrams (DSCP 8),
+	// interleaved at ingress. Neither flow prefix nor the packet mark selects
+	// these classes via the wire frame; only the class config sets the mark.
+	outbound := []classify.PacketEnvelope{
+		packet("voice-a", 1, 1),
+		packet("bulk-a", 1, 2),
+		packet("voice-b", 1, 3),
+		packet("bulk-b", 1, 4),
+	}
+	if _, err := link.Inject(ctx, writer, outbound, 0); err != nil {
+		t.Fatal(err)
+	}
+	report, err := link.Capture(ctx, probe, link.CaptureOptions{Expected: 4, EventLimit: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantByFlow := map[string]uint8{"voice-a": 46, "voice-b": 46, "bulk-a": 8, "bulk-b": 8}
+	got := map[string]uint8{}
+	for _, observation := range report.Events {
+		got[observation.Flow] = observation.DSCP
+	}
+	if len(got) != 4 {
+		t.Fatalf("observed %d distinct flows: %+v", len(got), report.Events)
+	}
+	for flow, want := range wantByFlow {
+		if got[flow] != want {
+			t.Errorf("flow %q DSCP = %d, want %d", flow, got[flow], want)
+		}
+	}
+	// The wire frames still reconcile byte-for-byte; marking changes no frames
+	// or shaper accounting.
+	verified, err := control.Reconcile(service.Engine.History(0, 20), report)
+	if err != nil || !verified.Equal() || verified.Matched.Packets != 4 {
+		t.Fatalf("reconcile after marking: %+v %v", verified, err)
 	}
 }
 

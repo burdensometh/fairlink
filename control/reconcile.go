@@ -144,6 +144,7 @@ func checkObservations(report link.ProbeReport) error {
 	for index, observation := range report.Events {
 		if observation.Bytes < classify.HeaderBytes+len(observation.Flow) ||
 			observation.Bytes > classify.MaxPacketBytes || observation.Mark > classify.MaxMark ||
+			observation.DSCP > classify.MaxDSCP ||
 			!classify.ValidName(observation.Flow) || !validDigest(observation.Digest) {
 			return fmt.Errorf("invalid receive observation %d", index+1)
 		}

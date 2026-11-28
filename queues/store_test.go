@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"fairlink/classify"
+	"fairlink/link"
 )
 
 func TestEvictionIsAtomicAcrossClassAndGlobalLimits(t *testing.T) {
@@ -23,7 +24,11 @@ func TestEvictionIsAtomicAcrossClassAndGlobalLimits(t *testing.T) {
 	}
 	enqueue := func(name string, seq uint64, body int) Verdict {
 		t.Helper()
-		r, err := q.Enqueue(classify.PacketEnvelope{Flow: name, Sequence: seq, Body: make([]byte, body)}, match(name), time.Now())
+		frame, err := link.V1Frame(classify.PacketEnvelope{Flow: name, Sequence: seq, Body: make([]byte, body)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := q.Enqueue(frame, match(name), time.Now())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -60,7 +65,11 @@ func TestRetryPreservesOrderAndReloadChecksBacklog(t *testing.T) {
 	}
 	payload := []byte{3}
 	match := classify.Match{Class: classify.FlowClass{Name: "a"}, Generation: 4}
-	packet := classify.PacketEnvelope{Flow: "a", Body: payload}
+	envelope := classify.PacketEnvelope{Flow: "a", Body: payload}
+	packet, err := link.V1Frame(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
 	old, err := q.Enqueue(packet, match, time.Time{})
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +81,7 @@ func TestRetryPreservesOrderAndReloadChecksBacklog(t *testing.T) {
 	}
 	now := time.Now()
 	slot, err := q.Retry("a", old.ID, now)
-	if err != nil || slot.Attempts != 1 || !slot.RetryAt.Equal(now) || slot.Packet.Body[0] != 3 {
+	if err != nil || slot.Attempts != 1 || !slot.RetryAt.Equal(now) || slot.Frame.Body[0] != 3 {
 		t.Fatalf("retry lost identity: %+v %v", slot, err)
 	}
 	if err := q.Reconfigure(global, nil); err == nil {

@@ -1,6 +1,6 @@
 # Fairlink
 
-Fairlink receives v1 UDP datagrams on a numeric loopback address, classifies each datagram, and forwards it to a separate loopback socket under configured rate and queue limits. It uses the Go standard library. The independent receiver records what arrived, including sequence, size, payload fingerprint, and time.
+Fairlink receives Fairlink UDP datagrams on a numeric loopback address, classifies each datagram, and forwards it to a separate loopback socket under configured rate and queue limits. It understands both the original v1 frame and the CRC32C-protected v2 frame; a legal v1 datagram is always forwarded as its original bytes. It uses the Go standard library. The independent receiver records what arrived, including sequence, size, wire version, payload fingerprint, and time.
 
 ## Build and run
 
@@ -24,7 +24,7 @@ bin/fairlink serve -config configs/v1.json -ingress 127.0.0.1:31320 \
 bin/fairlink inject -to 127.0.0.1:31320 -frames fixtures/traffic-v1.hex -spacing 250ms
 ```
 
-Port zero selects an ephemeral listener port. Both commands support `-ready-file`. Set `-expect` to zero for a duration-based probe. Pass `-frames output.hex` to the probe to retain a capture in v1 wire-fixture form. The process names use numeric loopback literals, including bracketed IPv6. A graceful service shutdown closes admission and waits up to `-drain-timeout` for the existing backlog. A paused service can finish with queued packets and a nonzero exit.
+Port zero selects an ephemeral listener port. Both commands support `-ready-file`. Set `-expect` to zero for a duration-based probe. Pass `-frames output.hex` to the probe to retain a capture in wire-fixture form (a v2-headed fixture that keeps each received datagram's version). The process names use numeric loopback literals, including bracketed IPv6. A graceful service shutdown closes admission and waits up to `-drain-timeout` for the existing backlog. A paused service can finish with queued packets and a nonzero exit.
 
 ## Data path
 
@@ -37,7 +37,9 @@ Port zero selects an ephemeral listener port. Both commands support `-ready-file
 | `link` | `UDPReader.Read`, `UDPWriter.Send`, `Capture` |
 | `control` | `OpenService`, `Engine.Admit`, `Run`, `Step`, `Reload`, `Snapshot` |
 
-Ingress validates the wire header before classification. Rules match in file order and may test a flow prefix, a mark, or both. The first matching rule wins, with the default class used when no rule matches. Each queued packet holds its admission generation, class, group, priority, and queue ID.
+Ingress validates the wire header before classification. A v2 datagram whose CRC32C checksum does not match is rejected before classification: it is metered separately as a CRC failure, never enters a queue, and never earns or consumes send eligibility. Structurally malformed datagrams keep their own malformed counter. Rules match in file order and may test a flow prefix, a mark, or both. The first matching rule wins, with the default class used when no rule matches. Each queued packet holds its admission generation, class, group, priority, and queue ID.
+
+Every frame carries its exact wire bytes and its wire version through the whole data path. A legal v1 datagram is forwarded byte-for-byte in its original form; a v2 datagram keeps its header, payload and CRC32C trailer. Mixed v1/v2 queues charge each packet by the complete frame that is actually forwarded, so a v2 frame accounts for four more bytes (the CRC32C trailer) than the equivalent v1 frame. Pacing reservations, queue byte limits, drop accounting and the recorded send size all use that real wire size.
 
 The queue enforces packet and byte limits at both class and root scope. Drop-tail rejects the arrival. Drop-head evaluates the entire eviction first and can evict only from the arriving class. Bounded backpressure waits in the service ingress loop. Waiting admissions classify again if a configuration changes before they join a queue. UDP producers can independently lose traffic upstream of Fairlink, for example if the OS receive buffer fills during the wait.
 
@@ -72,14 +74,14 @@ curl -fsS -X POST -H 'X-Fairlink-Control: 1' http://127.0.0.1:31322/v1/resume
 
 Reload is atomic. Existing packets remain in their original class and carry their original rule generation. Rates and scheduler settings apply at the switch, subject to existing balances. New buckets begin empty on reload, and retained buckets keep credit subject to the new capacity. Removing a class with queued data, changing its group or priority, and setting limits below existing depth all fail with a conflict. New traffic may join a different class after a rule change, so both classes can have packets from the same flow and per-flow order can cross the class boundary. FIFO is scoped to each class queue.
 
-Snapshot receive and loss counters describe datagrams handled by Fairlink. Malformed inputs have separate counters, with byte counts capped at the receive buffer for oversized inputs. Probe forward gaps count jumps observed at arrival. Duplicate detection is exact within its 128-sequence window. Per-class lifetime byte share uses all sent bytes as its denominator, including bytes from classes subsequently removed. Reload preserves the global counters and moves removed class counters to a retired aggregate.
+Snapshot receive and loss counters describe datagrams handled by Fairlink. Malformed inputs have separate counters, with byte counts capped at the receive buffer for oversized inputs. v2 CRC32C failures have their own counter and are never classified or queued. Probe forward gaps count jumps observed at arrival. Duplicate detection is exact within its 128-sequence window. Per-class lifetime byte share uses all sent bytes as its denominator, including bytes from classes subsequently removed. Reload preserves the global counters and moves removed class counters to a retired aggregate.
 
 ## Persistent v1 formats
 
 - **QoS JSON.** `configs/v1.json` and `configs/v1-slower.json` exercise ordered selectors, a default, queue policy, root/group/class budgets, priority, quanta, and retry timings. `fairlink config -file INPUT -write OUTPUT` validates, canonicalizes and atomically replaces a file. A running service applies reloads to memory.
-- **Wire datagram.** The 16-byte header starts with ASCII `FLNK`, followed by a version byte of 1, flow-name length, mark, a zero reserved byte, and an unsigned 64-bit network-order sequence. The flow name and payload follow consecutively. The frame is the UDP payload. Its total size determines pacing and queue byte accounting.
-- **Wire fixture.** The first line of `fixtures/*.hex` is `fairlink-frames-v1`. Each subsequent data line is one complete frame in hex. The committed fixture files can be regenerated from the adjacent v1 traffic plans or written by an independent receive probe.
-- **Measurement JSON.** `fairlink checkpoint` saves consistent status as version 1; two checkpoints for the same run can be read back to compute a measurement window. A checkpoint is a historical count and observation of queue depths. Live packet and retry state is in memory.
+- **Wire datagram.** The 16-byte header starts with ASCII `FLNK`, followed by a version byte, flow-name length, mark, a zero reserved byte, and an unsigned 64-bit network-order sequence. The flow name and payload follow consecutively. A v1 frame (`version` byte of 1) ends there; its total size determines pacing and queue byte accounting. A v2 frame (`version` byte of 2) appends a four-byte big-endian CRC32C (Castagnoli) checksum over every preceding byte, and its accounting includes those four bytes. The frame is the UDP payload. The largest accepted datagram is the v2 maximum of 1224 bytes.
+- **Wire fixture.** A fixture whose first line is `fairlink-frames-v1` holds only v1 records, one complete frame in hex per data line. A fixture headed `fairlink-frames-v2` may mix v1 and v2 frames; each data line is one complete datagram retained in its own wire version and payload. Readers accept both headers. `fairlink fixture -plan ... -version 2` generates CRC32C frames into a v2-headed fixture, while the default and the committed fixtures remain v1. The committed fixture files can be regenerated from the adjacent v1 traffic plans or written by an independent receive probe.
+- **Measurement JSON.** `fairlink checkpoint` saves consistent status as version 1; two checkpoints for the same run can be read back to compute a measurement window. A checkpoint is a historical count and observation of queue depths. The status snapshot and the measurement window both report `crc_failures` independently of `malformed`. Live packet and retry state is in memory.
 
 ```sh
 bin/fairlink fixture -plan fixtures/traffic-plan-v1.json -write /tmp/fairlink-traffic.hex

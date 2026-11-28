@@ -8,13 +8,14 @@ import (
 	"time"
 
 	"fairlink/classify"
+	"fairlink/link"
 )
 
 var ErrLease = errors.New("queue lease is stale")
 
 type QueueSlot struct {
 	ID       uint64
-	Packet   classify.PacketEnvelope
+	Frame    link.Frame
 	Match    classify.Match
 	QueuedAt time.Time
 	Attempts int
@@ -50,12 +51,15 @@ func New(global Limits, policies map[string]Policy) (*Store, error) {
 	return store, nil
 }
 
-func (s *Store) Enqueue(p classify.PacketEnvelope, match classify.Match, now time.Time) (Verdict, error) {
+func (s *Store) Enqueue(frame link.Frame, match classify.Match, now time.Time) (Verdict, error) {
+	if err := frame.Validate(); err != nil {
+		return Verdict{}, err
+	}
 	queue, found := s.classes[match.Class.Name]
 	if !found {
 		return Verdict{}, fmt.Errorf("unconfigured queue %q", match.Class.Name)
 	}
-	size := p.Size()
+	size := frame.Size()
 	if size > queue.policy.Limits.Bytes || size > s.global.Bytes {
 		return Verdict{Reason: PacketTooLarge}, nil
 	}
@@ -93,7 +97,7 @@ func (s *Store) Enqueue(p classify.PacketEnvelope, match classify.Match, now tim
 	}
 
 	s.nextID++
-	slot := QueueSlot{ID: s.nextID, Packet: p.Clone(), Match: match, QueuedAt: now}
+	slot := QueueSlot{ID: s.nextID, Frame: frame.Clone(), Match: match, QueuedAt: now}
 	queue.ring.push(slot)
 	queue.bytes += size
 	s.packets++
@@ -113,7 +117,7 @@ func (s *Store) planEviction(queue *classQueue, size int) (int, bool) {
 		if count == queue.ring.count {
 			break
 		}
-		freed += queue.ring.at(count).Packet.Size()
+		freed += queue.ring.at(count).Frame.Size()
 	}
 	return 0, false
 }
@@ -148,7 +152,7 @@ func (s *Store) Retry(name string, id uint64, retryAt time.Time) (QueueSlot, err
 
 func (s *Store) removeFront(queue *classQueue) QueueSlot {
 	slot := queue.ring.pop()
-	size := slot.Packet.Size()
+	size := slot.Frame.Size()
 	queue.bytes -= size
 	s.packets--
 	s.bytes -= size

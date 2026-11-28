@@ -16,7 +16,6 @@ type UDPWriter struct {
 	mu      sync.Mutex
 	conn    *net.UDPConn
 	timeout time.Duration
-	frame   [classify.MaxPacketBytes]byte
 }
 
 func DialUDP(destination string, timeout time.Duration) (*UDPWriter, error) {
@@ -34,14 +33,17 @@ func DialUDP(destination string, timeout time.Duration) (*UDPWriter, error) {
 	return &UDPWriter{conn: conn, timeout: timeout}, nil
 }
 
-func (w *UDPWriter) Send(ctx context.Context, packet classify.PacketEnvelope) LinkFeedback {
+// Send forwards the exact wire bytes of the frame, preserving the version in
+// which the datagram arrived. A frame missing its wire representation is
+// encoded on demand according to its declared version.
+func (w *UDPWriter) Send(ctx context.Context, frame Frame) LinkFeedback {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	at := time.Now()
 	if ctx.Err() != nil {
 		return LinkFeedback{Status: Retryable, Reason: "context-canceled", At: at}
 	}
-	frame, err := Encode(packet, w.frame[:0])
+	wire, err := frameBytes(frame)
 	if err != nil {
 		return LinkFeedback{Status: Rejected, Reason: "invalid-frame", At: at}
 	}
@@ -52,9 +54,9 @@ func (w *UDPWriter) Send(ctx context.Context, packet classify.PacketEnvelope) Li
 	if err := w.conn.SetWriteDeadline(deadline); err != nil {
 		return LinkFeedback{Status: Rejected, Reason: "socket-closed", At: at}
 	}
-	n, err := w.conn.Write(frame)
+	n, err := w.conn.Write(wire)
 	at = time.Now()
-	if err == nil && n == len(frame) {
+	if err == nil && n == len(wire) {
 		return LinkFeedback{Status: Accepted, Bytes: n, At: at}
 	}
 	if n != 0 {
@@ -70,6 +72,33 @@ func (w *UDPWriter) Send(ctx context.Context, packet classify.PacketEnvelope) Li
 		return LinkFeedback{Status: Retryable, Reason: "write-timeout", At: at}
 	}
 	return LinkFeedback{Status: Retryable, Reason: "write-failed", At: at}
+}
+
+// frameBytes returns the complete datagram to put on the wire, encoding a
+// frame whose Wire slice was not retained.
+func frameBytes(frame Frame) ([]byte, error) {
+	if len(frame.Wire) != 0 {
+		if err := frame.Validate(); err != nil {
+			return nil, err
+		}
+		return frame.Wire, nil
+	}
+	switch frame.Version {
+	case 0, WireVersion1:
+		encoded, err := V1Frame(frame.PacketEnvelope)
+		if err != nil {
+			return nil, err
+		}
+		return encoded.Wire, nil
+	case WireVersion2:
+		encoded, err := V2Frame(frame.PacketEnvelope)
+		if err != nil {
+			return nil, err
+		}
+		return encoded.Wire, nil
+	default:
+		return nil, fmt.Errorf("%w: %d", ErrFrameVersion, frame.Version)
+	}
 }
 
 func (w *UDPWriter) Close() error {
@@ -106,11 +135,18 @@ func (r *UDPReader) Close() error {
 }
 
 type ReceiveEvent struct {
-	Packet classify.PacketEnvelope
-	At     time.Time
-	Bytes  int
-	Peer   string
-	Err    error
+	Frame Frame
+	At    time.Time
+	Bytes int
+	Peer  string
+	Err   error
+}
+
+// Packet returns the decoded envelope together with the decode error. It
+// preserves the historical ReceiveEvent surface for callers that only need
+// the envelope; a v2 CRC failure remains visible through Err.
+func (e ReceiveEvent) Packet() (classify.PacketEnvelope, error) {
+	return e.Frame.PacketEnvelope, e.Err
 }
 
 // Read serves one receive loop. The callback may stop it by returning false;
@@ -120,7 +156,9 @@ func (r *UDPReader) Read(ctx context.Context, handle func(ReceiveEvent) bool) er
 		return fmt.Errorf("UDP read loop already running")
 	}
 	defer r.running.Store(false)
-	var buffer [classify.MaxPacketBytes + 1]byte
+	// One extra byte lets the loop distinguish an oversized datagram instead
+	// of silently truncating it to the accepted maximum.
+	var buffer [MaxWireBytes + 1]byte
 	if err := r.conn.SetReadDeadline(time.Time{}); err != nil {
 		return err
 	}
@@ -142,8 +180,9 @@ func (r *UDPReader) Read(ctx context.Context, handle func(ReceiveEvent) bool) er
 			}
 			return err
 		}
+		datagram := buffer[:n]
 		event := ReceiveEvent{At: time.Now(), Bytes: n, Peer: peer.String()}
-		event.Packet, event.Err = Decode(buffer[:n])
+		event.Frame, event.Err = DecodeFrame(datagram)
 		if !handle(event) {
 			return nil
 		}

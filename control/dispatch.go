@@ -57,7 +57,7 @@ func (e *Engine) step(ctx context.Context) (StepResult, error) {
 	slot := selection.Slot
 	class := slot.Match.Class
 	attempt := Attempt{
-		QueueID: slot.ID, Class: class.Name, Flow: slot.Packet.Flow, Sequence: slot.Packet.Sequence,
+		QueueID: slot.ID, Class: class.Name, Flow: slot.Frame.Flow, Sequence: slot.Frame.Sequence,
 		Generation: slot.Match.Generation, Round: round.Number, Number: slot.Attempts + 1,
 	}
 
@@ -80,7 +80,7 @@ func (e *Engine) transmit(ctx context.Context, slot queues.QueueSlot, attempt At
 	}
 
 	class := slot.Match.Class
-	size := slot.Packet.Size()
+	size := slot.Frame.Size()
 	ticket, ready, err := e.ledger.Reserve(class.Group, class.Name, size, now)
 	if err != nil {
 		return link.LinkFeedback{}, err
@@ -94,7 +94,7 @@ func (e *Engine) transmit(ctx context.Context, slot queues.QueueSlot, attempt At
 	if interrupted {
 		feedback = link.LinkFeedback{Status: link.Retryable, Reason: "reservation-interrupted", At: now}
 	} else {
-		feedback = e.sender.Send(ctx, slot.Packet).Normalize(size)
+		feedback = e.sender.Send(ctx, slot.Frame).Normalize(size)
 	}
 	if feedback.At.IsZero() {
 		feedback.At = now
@@ -153,7 +153,7 @@ func (e *Engine) recordFailure(class *Traffic) {
 }
 
 func (e *Engine) recordDrop(slot queues.QueueSlot, now time.Time, round uint64, reason queues.Reason, feedback *link.LinkFeedback) {
-	size := slot.Packet.Size()
+	size := slot.Frame.Size()
 	e.totals.drop(reason, size)
 	e.classMetrics[slot.Match.Class.Name].drop(reason, size)
 	e.packetEvent(now, EventDrop, slot, round, string(reason), feedback)

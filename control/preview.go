@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"fairlink/classify"
+	"fairlink/link"
 )
 
 type RouteVolume struct {
@@ -43,8 +44,9 @@ type transition struct {
 
 // PreviewFixture applies the configured selectors to each wire record.
 // Oversized counts cover admission's fixed byte limits. Pressure from
-// competing traffic remains a property of the running queue.
-func PreviewFixture(config Config, previous *Config, packets []classify.PacketEnvelope) (Preview, error) {
+// competing traffic remains a property of the running queue. Each record is
+// charged by its real forwarded frame size, including a v2 CRC trailer.
+func PreviewFixture(config Config, previous *Config, frames []link.Frame) (Preview, error) {
 	active, err := config.compile(1)
 	if err != nil {
 		return Preview{}, fmt.Errorf("preview config: %w", err)
@@ -59,10 +61,11 @@ func PreviewFixture(config Config, previous *Config, packets []classify.PacketEn
 	routes := make(map[routeKey]RouteVolume)
 	changes := make(map[transition]RouteChange)
 	result := Preview{}
-	for index, packet := range packets {
-		if err := packet.Validate(); err != nil {
-			return Preview{}, fmt.Errorf("fixture packet %d: %w", index+1, err)
+	for index, frame := range frames {
+		if err := frame.Validate(); err != nil {
+			return Preview{}, fmt.Errorf("fixture frame %d: %w", index+1, err)
 		}
+		packet := frame.PacketEnvelope
 		match := active.table.Lookup(packet)
 		key := routeKey{class: match.Class.Name, rule: match.Rule}
 		route, found := routes[key]
@@ -70,7 +73,7 @@ func PreviewFixture(config Config, previous *Config, packets []classify.PacketEn
 			capacity := min(config.GlobalQueue.Bytes, active.policies[key.class].Limits.Bytes)
 			route = RouteVolume{Class: match.Class, Rule: match.Rule, LimitBytes: capacity}
 		}
-		size := packet.Size()
+		size := frame.Size()
 		result.Traffic.add(size)
 		route.Traffic.add(size)
 		if size > route.LimitBytes {

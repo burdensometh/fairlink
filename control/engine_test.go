@@ -42,13 +42,22 @@ func packet(flow string, mark classify.Mark, sequence uint64) classify.PacketEnv
 	return classify.PacketEnvelope{Flow: flow, Mark: mark, Sequence: sequence, Body: []byte{1, 3, 5}}
 }
 
-func acceptInMemory(_ context.Context, packet classify.PacketEnvelope) link.LinkFeedback {
-	return link.LinkFeedback{Status: link.Accepted, Bytes: packet.Size()}
+func frame(t *testing.T, envelope classify.PacketEnvelope) link.Frame {
+	t.Helper()
+	encoded, err := link.V1Frame(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
 }
 
-func add(t *testing.T, engine *control.Engine, packet classify.PacketEnvelope) control.Admission {
+func acceptInMemory(_ context.Context, received link.Frame) link.LinkFeedback {
+	return link.LinkFeedback{Status: link.Accepted, Bytes: received.Size()}
+}
+
+func add(t *testing.T, engine *control.Engine, envelope classify.PacketEnvelope) control.Admission {
 	t.Helper()
-	result, err := engine.Admit(packet)
+	result, err := engine.Admit(frame(t, envelope))
 	if err != nil || result.Reason != queues.Admitted {
 		t.Fatalf("admit: %+v %v", result, err)
 	}
@@ -86,7 +95,7 @@ func TestConfigV1RoundTripAndRejectedInput(t *testing.T) {
 		strings.Replace(string(first), "\"version\": 1", "\"version\": 2", 1),
 		strings.Replace(string(first), "\"version\": 1", "\"version\": 1, \"version\": 1", 1),
 		strings.Replace(string(first), "\"version\": 1", "\"Version\": 1", 1),
-		strings.Replace(string(first), "\"burst_bytes\": 1220", "\"unrecognized\": 1220", 1),
+		strings.Replace(string(first), "\"burst_bytes\": 1224", "\"unrecognized\": 1224", 1),
 		string(first) + "{}",
 	} {
 		if _, err := control.ReadV1(strings.NewReader(bad)); err == nil {
@@ -170,7 +179,7 @@ func TestBlockedAdmissionReclassifiesAfterReload(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		admission, err := engine.Submit(ctx, packet("voice", 14, 2))
+		admission, err := engine.Submit(ctx, frame(t, packet("voice", 14, 2)))
 		done <- result{admission, err}
 	}()
 	ticker := time.NewTicker(time.Millisecond)
@@ -229,7 +238,7 @@ func TestRealServiceAndIndependentCapture(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer writer.Close()
-	outbound := []classify.PacketEnvelope{packet("voice", 10, 1), packet("voice", 10, 2)}
+	outbound := []link.Frame{frame(t, packet("voice", 10, 1)), frame(t, packet("voice", 10, 2))}
 	if _, err := link.Inject(ctx, writer, outbound, 0); err != nil {
 		t.Fatal(err)
 	}

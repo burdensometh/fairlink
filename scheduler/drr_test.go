@@ -6,11 +6,12 @@ import (
 	"time"
 
 	"fairlink/classify"
+	"fairlink/link"
 	"fairlink/pacer"
 	"fairlink/queues"
 )
 
-var options = Options{ControlBurstBytes: 1220, RetryLimit: 2, RetryDelayMS: 5, BatchSize: 16}
+var options = Options{ControlBurstBytes: link.MaxWireBytes, RetryLimit: 2, RetryDelayMS: 5, BatchSize: 16}
 
 func testScheduler(tb testing.TB, classes []Class, root pacer.Spec, start time.Time) (*Scheduler, *queues.Store, *pacer.TokenLedger) {
 	tb.Helper()
@@ -43,9 +44,18 @@ func classWith(name string, priority classify.Priority, quantum int) Class {
 	return Class{FlowClass: classify.FlowClass{Name: name, Group: "g", Priority: priority}, Quantum: quantum}
 }
 
+func v1Frame(tb testing.TB, packet classify.PacketEnvelope) link.Frame {
+	tb.Helper()
+	frame, err := link.V1Frame(packet)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return frame
+}
+
 func queueFrame(tb testing.TB, q *queues.Store, class Class, packet classify.PacketEnvelope, now time.Time) {
 	tb.Helper()
-	verdict, err := q.Enqueue(packet, classify.Match{Class: class.FlowClass, Generation: 1}, now)
+	verdict, err := q.Enqueue(v1Frame(tb, packet), classify.Match{Class: class.FlowClass, Generation: 1}, now)
 	if err != nil || verdict.Reason != queues.Admitted {
 		tb.Fatalf("prepare %s: %+v %v", class.FlowClass.Name, verdict, err)
 	}
@@ -54,7 +64,7 @@ func queueFrame(tb testing.TB, q *queues.Store, class Class, packet classify.Pac
 func accept(tb testing.TB, schedule *Scheduler, queue *queues.Store, ledger *pacer.TokenLedger, choice *Selection, now time.Time) {
 	tb.Helper()
 	route := choice.Slot.Match.Class
-	ticket, _, err := ledger.Reserve(route.Group, route.Name, choice.Slot.Packet.Size(), now)
+	ticket, _, err := ledger.Reserve(route.Group, route.Name, choice.Slot.Frame.Size(), now)
 	if err != nil || ticket == nil {
 		tb.Fatalf("reserve choice: %v", err)
 	}
@@ -94,7 +104,7 @@ func TestDRRWeightsAndControlBound(t *testing.T) {
 		name := pick.Slot.Match.Class.Name
 		totals[name]++
 		if name == "signal" {
-			streak += pick.Slot.Packet.Size()
+			streak += pick.Slot.Frame.Size()
 			if streak > options.ControlBurstBytes {
 				t.Fatalf("control exceeded the bound while regular queues were ready: %d", streak)
 			}

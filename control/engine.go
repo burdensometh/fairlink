@@ -58,6 +58,7 @@ type Engine struct {
 	totals       Traffic
 	retired      Traffic
 	malformed    Volume
+	crcFailures  Volume
 	classMetrics map[string]*Traffic
 	roundTotals  RoundTotals
 	lastRound    scheduler.SchedulerRound

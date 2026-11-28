@@ -15,7 +15,7 @@ func inject(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	flags := flag.NewFlagSet("inject", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	destination := flags.String("to", "127.0.0.1:31320", "UDP destination")
-	fixture := flags.String("frames", "", "v1 wire fixture to send")
+	fixture := flags.String("frames", "", "wire fixture (v1 or mixed v2) to send")
 	spacing := flags.Duration("spacing", 0, "wall time between datagrams")
 	timeout := flags.Duration("timeout", 10*time.Second, "entire injection deadline")
 	if err := flags.Parse(args); err != nil {
@@ -27,7 +27,7 @@ func inject(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	if flags.NArg() != 0 || *fixture == "" || *timeout <= 0 {
 		return errors.New("inject needs -frames and a positive -timeout")
 	}
-	packets, err := loadFixture(*fixture)
+	frames, err := loadFixture(*fixture)
 	if err != nil {
 		return fmt.Errorf("load wire fixture: %w", err)
 	}
@@ -38,6 +38,6 @@ func inject(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	defer writer.Close()
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
-	result, err := link.Inject(ctx, writer, packets, *spacing)
+	result, err := link.Inject(ctx, writer, frames, *spacing)
 	return errors.Join(err, writeJSON(stdout, result))
 }

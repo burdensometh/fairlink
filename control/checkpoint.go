@@ -100,6 +100,7 @@ type Window struct {
 	ElapsedNanos    int64        `json:"elapsed_ns"`
 	Traffic         Traffic      `json:"traffic"`
 	Malformed       Volume       `json:"malformed"`
+	CRCFailures     Volume       `json:"crc_failures"`
 	BacklogStart    queues.Depth `json:"backlog_start"`
 	BacklogEnd      queues.Depth `json:"backlog_end"`
 	BytesPerSecond  float64      `json:"bytes_per_second"`
@@ -122,10 +123,14 @@ func Between(before, after Checkpoint) (Window, error) {
 	if err != nil {
 		return Window{}, fmt.Errorf("malformed: %w", err)
 	}
+	crcFailures, err := subtractVolume(last.CRCFailures, first.CRCFailures)
+	if err != nil {
+		return Window{}, fmt.Errorf("crc failures: %w", err)
+	}
 	elapsed := last.At.Sub(first.At)
 	return Window{
 		Run: before.Run, StartGeneration: first.Generation, EndGeneration: last.Generation,
-		ElapsedNanos: elapsed.Nanoseconds(), Traffic: delta, Malformed: malformed,
+		ElapsedNanos: elapsed.Nanoseconds(), Traffic: delta, Malformed: malformed, CRCFailures: crcFailures,
 		BacklogStart: first.Backlog, BacklogEnd: last.Backlog,
 		BytesPerSecond: float64(delta.Sent.Bytes) / elapsed.Seconds(),
 	}, nil

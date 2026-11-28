@@ -107,6 +107,7 @@ type Snapshot struct {
 	Totals        Traffic                   `json:"totals"`
 	Retired       Traffic                   `json:"retired_classes"`
 	Malformed     Volume                    `json:"malformed"`
+	CRCFailures   Volume                    `json:"crc_failures"`
 	Waiting       int                       `json:"waiting_admissions"`
 	Backlog       queues.Depth              `json:"backlog"`
 	Queues        []queues.ClassDepth       `json:"queues"`
@@ -146,6 +147,7 @@ type PacketEvent struct {
 	Class       string            `json:"class"`
 	Group       string            `json:"group"`
 	Priority    classify.Priority `json:"priority"`
+	Version     uint8             `json:"wire_version"`
 	Mark        uint8             `json:"mark"`
 	Digest      string            `json:"payload_sha256,omitempty"`
 	Sequence    uint64            `json:"sequence"`
@@ -156,9 +158,10 @@ type PacketEvent struct {
 }
 
 func (e *Engine) packetEvent(now time.Time, kind EventKind, slot queues.QueueSlot, round uint64, reason string, feedback *link.LinkFeedback) {
+	frame := slot.Frame
 	var digest string
 	if kind == EventSend {
-		digest = link.PayloadDigest(slot.Packet.Body)
+		digest = link.PayloadDigest(frame.Body)
 	}
 	e.events.append(Event{
 		At: now, Kind: kind, Generation: slot.Match.Generation,
@@ -166,7 +169,7 @@ func (e *Engine) packetEvent(now time.Time, kind EventKind, slot queues.QueueSlo
 		Packet: &PacketEvent{
 			QueueID: slot.ID, Round: round, Class: slot.Match.Class.Name,
 			Group: slot.Match.Class.Group, Priority: slot.Match.Class.Priority,
-			Mark: uint8(slot.Packet.Mark), Digest: digest, Sequence: slot.Packet.Sequence, Flow: slot.Packet.Flow, Bytes: slot.Packet.Size(),
+			Version: frame.Version, Mark: uint8(frame.Mark), Digest: digest, Sequence: frame.Sequence, Flow: frame.Flow, Bytes: frame.Size(),
 			Attempt: slot.Attempts, QueuedForNS: max(0, now.Sub(slot.QueuedAt).Nanoseconds()),
 		},
 	})
@@ -243,7 +246,8 @@ func (e *Engine) Snapshot() Snapshot {
 	}
 	return Snapshot{
 		At: now, Generation: e.generation, Paused: e.ledger.Paused(), AdmissionOpen: e.admissionOpen,
-		Totals: e.totals.clone(), Retired: e.retired.clone(), Malformed: e.malformed, Waiting: e.waiting,
+		Totals: e.totals.clone(), Retired: e.retired.clone(), Malformed: e.malformed, CRCFailures: e.crcFailures,
+		Waiting: e.waiting,
 		Backlog: e.queues.Depth(), Queues: e.queues.Snapshot(now), Classes: classes,
 		Ledger: e.ledger.Snapshot(now), Scheduler: e.scheduler.Snapshot(), Rounds: e.roundTotals,
 		LastRound: lastRound, EventCursor: e.events.next,
@@ -254,4 +258,13 @@ func (e *Engine) RecordMalformed(bytes int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.malformed.add(max(0, bytes))
+}
+
+// RecordCRCFailure meters a v2 datagram whose CRC32C checksum did not match.
+// It is counted before classification: the datagram never enters a queue and
+// never earns or consumes send eligibility.
+func (e *Engine) RecordCRCFailure(bytes int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.crcFailures.add(max(0, bytes))
 }

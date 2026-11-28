@@ -1,6 +1,7 @@
 package link
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -16,6 +17,7 @@ type Observation struct {
 	Flow     string    `json:"flow"`
 	Sequence uint64    `json:"sequence"`
 	Mark     uint8     `json:"mark"`
+	Version  uint8     `json:"wire_version"`
 	Bytes    int       `json:"bytes"`
 	Digest   string    `json:"payload_sha256"`
 	At       time.Time `json:"at"`
@@ -32,12 +34,6 @@ type FlowObservation struct {
 	OutOfOrder    uint64 `json:"out_of_order"`
 	Duplicates    uint64 `json:"duplicates_in_window"`
 	OutsideWindow uint64 `json:"outside_window"`
-}
-
-type probeFlow struct {
-	observation FlowObservation
-	seen        [probeWindow]uint64
-	valid       [probeWindow]bool
 }
 
 func (state *probeFlow) record(sequence uint64, size int) {
@@ -68,10 +64,19 @@ func (state *probeFlow) record(sequence uint64, size int) {
 	state.seen[index] = sequence
 }
 
+type probeFlow struct {
+	observation FlowObservation
+	seen        [probeWindow]uint64
+	valid       [probeWindow]bool
+}
+
 type ProbeReport struct {
 	Packets       uint64            `json:"packets"`
 	Bytes         uint64            `json:"bytes"`
+	V1Packets     uint64            `json:"v1_packets"`
+	V2Packets     uint64            `json:"v2_packets"`
 	Malformed     uint64            `json:"malformed"`
+	CRCFailures   uint64            `json:"crc_failures"`
 	Untracked     uint64            `json:"untracked_flows_packets"`
 	OmittedEvents uint64            `json:"omitted_events"`
 	FirstAt       *time.Time        `json:"first_at,omitempty"`
@@ -95,10 +100,17 @@ func NewProbe(limit int) (*Probe, error) {
 
 func (p *Probe) Record(event ReceiveEvent) {
 	if event.Err != nil {
+		if isCRCError(event.Err) {
+			// A failed v2 checksum is classified before any flow accounting and
+			// must not be confused with a structurally malformed datagram.
+			p.report.CRCFailures++
+			return
+		}
 		p.report.Malformed++
 		return
 	}
-	packet := event.Packet
+	frame := event.Frame
+	packet := frame.PacketEnvelope
 	at := event.At
 	if p.report.FirstAt == nil {
 		p.report.FirstAt = &at
@@ -106,6 +118,12 @@ func (p *Probe) Record(event ReceiveEvent) {
 	p.report.LastAt = &at
 	p.report.Packets++
 	p.report.Bytes += uint64(event.Bytes)
+	switch frame.Version {
+	case WireVersion1:
+		p.report.V1Packets++
+	case WireVersion2:
+		p.report.V2Packets++
+	}
 	state := p.flows[packet.Flow]
 	if state == nil && len(p.flows) < MaxProbeFlows {
 		state = &probeFlow{observation: FlowObservation{Flow: packet.Flow}}
@@ -121,10 +139,14 @@ func (p *Probe) Record(event ReceiveEvent) {
 		return
 	}
 	p.report.Events = append(p.report.Events, Observation{
-		Flow: packet.Flow, Sequence: packet.Sequence, Mark: uint8(packet.Mark),
+		Flow: packet.Flow, Sequence: packet.Sequence, Mark: uint8(packet.Mark), Version: frame.Version,
 		Bytes: event.Bytes, Digest: PayloadDigest(packet.Body),
 		At: at, OffsetNS: at.Sub(*p.report.FirstAt).Nanoseconds(),
 	})
+}
+
+func isCRCError(err error) bool {
+	return errors.Is(err, ErrFrameCRC)
 }
 
 func (p *Probe) Packets() uint64 {

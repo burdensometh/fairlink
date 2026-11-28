@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"fairlink/classify"
+	"fairlink/link"
 	"fairlink/pacer"
 	"fairlink/queues"
 )
@@ -52,7 +53,7 @@ type scanResult struct {
 
 func (r scanResult) size() int {
 	if r.selected != nil {
-		return r.selected.Slot.Packet.Size()
+		return r.selected.Slot.Frame.Size()
 	}
 	return r.rootHeldBytes
 }
@@ -91,7 +92,7 @@ func (s *Scheduler) scan(lane *lane, queue QueueView, rate RateView, round *Sche
 	}
 	// One pass can retire an existing turn, and each later pass can add
 	// one quantum. The largest frame fits within this bound.
-	for range 1 + (classify.MaxPacketBytes+MinQuantum-1)/MinQuantum {
+	for range 1 + (link.MaxWireBytes+MinQuantum-1)/MinQuantum {
 		moreCredit := false
 		for range lane.names {
 			name := lane.names[lane.cursor]
@@ -119,7 +120,7 @@ func (s *Scheduler) scan(lane *lane, queue QueueView, rate RateView, round *Sche
 				continue
 			}
 
-			size := slot.Packet.Size()
+			size := slot.Frame.Size()
 			ready, err := rate.Check(group, name, size, round.At)
 			if err != nil {
 				return scanResult{}, fmt.Errorf("queue %s packet %d: %w", name, slot.ID, err)
@@ -196,7 +197,7 @@ func (s *Scheduler) Settle(selection *Selection, accepted, stillPending bool) er
 	state := selection.pick
 	selection.pick = nil
 	if accepted {
-		size := selection.Slot.Packet.Size()
+		size := selection.Slot.Frame.Size()
 		state.deficit -= size
 		if state.spec.FlowClass.Priority == classify.Control {
 			s.controlBytes = min(s.options.ControlBurstBytes, s.controlBytes+size)

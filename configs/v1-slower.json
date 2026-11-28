@@ -7,21 +7,21 @@
   },
   "root": {
     "bytes_per_second": 6000,
-    "burst_bytes": 1220
+    "burst_bytes": 1224
   },
   "groups": [
     {
       "name": "latency",
       "rate": {
         "bytes_per_second": 16000,
-        "burst_bytes": 1220
+        "burst_bytes": 1224
       }
     },
     {
       "name": "data",
       "rate": {
         "bytes_per_second": 12000,
-        "burst_bytes": 1220
+        "burst_bytes": 1224
       }
     }
   ],
@@ -32,7 +32,7 @@
       "priority": "regular",
       "rate": {
         "bytes_per_second": 16000,
-        "burst_bytes": 1220
+        "burst_bytes": 1224
       },
       "queue": {
         "limits": {
@@ -49,7 +49,7 @@
       "priority": "regular",
       "rate": {
         "bytes_per_second": 12000,
-        "burst_bytes": 1220
+        "burst_bytes": 1224
       },
       "queue": {
         "limits": {
@@ -66,7 +66,7 @@
       "priority": "control",
       "rate": {
         "bytes_per_second": 16000,
-        "burst_bytes": 1220
+        "burst_bytes": 1224
       },
       "queue": {
         "limits": {
@@ -94,7 +94,7 @@
     }
   ],
   "scheduler": {
-    "control_burst_bytes": 1220,
+    "control_burst_bytes": 1224,
     "retry_limit": 2,
     "retry_delay_ms": 8,
     "batch_size": 32

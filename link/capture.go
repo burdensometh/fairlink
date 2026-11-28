@@ -13,7 +13,8 @@ type CaptureOptions struct {
 }
 
 // Capture runs against an independent receive socket. An expected count of
-// zero captures until the context ends.
+// zero captures until the context ends. Captured frames keep the exact wire
+// bytes and version that arrived.
 func Capture(ctx context.Context, reader *UDPReader, options CaptureOptions) (ProbeReport, error) {
 	probe, err := NewProbe(options.EventLimit)
 	if err != nil {
@@ -23,7 +24,7 @@ func Capture(ctx context.Context, reader *UDPReader, options CaptureOptions) (Pr
 	readError := reader.Read(ctx, func(event ReceiveEvent) bool {
 		probe.Record(event)
 		if event.Err == nil && options.Frames != nil {
-			if err := options.Frames.Append(event.Packet); err != nil {
+			if err := options.Frames.AppendFrame(event.Frame); err != nil {
 				captureError = fmt.Errorf("capture datagram: %w", err)
 				return false
 			}

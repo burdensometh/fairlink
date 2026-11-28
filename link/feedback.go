@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"time"
-
-	"fairlink/classify"
 )
 
 type Status string
@@ -52,13 +50,14 @@ func (f LinkFeedback) Err() error {
 }
 
 // Sender returns accepted only for a completed datagram write. Retryable
-// means nothing was written and resubmitting the same sequence is safe.
+// means nothing was written and resubmitting the same sequence is safe. The
+// sender is responsible for forwarding the frame's exact wire bytes.
 type Sender interface {
-	Send(context.Context, classify.PacketEnvelope) LinkFeedback
+	Send(context.Context, Frame) LinkFeedback
 }
 
-type SendFunc func(context.Context, classify.PacketEnvelope) LinkFeedback
+type SendFunc func(context.Context, Frame) LinkFeedback
 
-func (f SendFunc) Send(ctx context.Context, packet classify.PacketEnvelope) LinkFeedback {
-	return f(ctx, packet)
+func (f SendFunc) Send(ctx context.Context, frame Frame) LinkFeedback {
+	return f(ctx, frame)
 }

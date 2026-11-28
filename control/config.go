@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"fairlink/classify"
+	"fairlink/link"
 	"fairlink/pacer"
 	"fairlink/queues"
 	"fairlink/scheduler"
@@ -77,8 +78,8 @@ func validateRate(name string, rate pacer.Spec) error {
 	if err := rate.Validate(); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
-	if rate.BurstBytes+rate.DebtBytes < classify.MaxPacketBytes {
-		return fmt.Errorf("%s: burst plus debt must hold a %d-byte frame", name, classify.MaxPacketBytes)
+	if rate.BurstBytes+rate.DebtBytes < link.MaxWireBytes {
+		return fmt.Errorf("%s: burst plus debt must hold a %d-byte frame", name, link.MaxWireBytes)
 	}
 	return nil
 }

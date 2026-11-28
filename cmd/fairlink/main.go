@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"syscall"
 
-	"fairlink/classify"
 	"fairlink/link"
 )
 
@@ -71,7 +70,8 @@ func writeJSON(writer io.Writer, value any) error {
 	return encoder.Encode(value)
 }
 
-func loadFixture(path string) ([]classify.PacketEnvelope, error) {
+// loadFixture returns complete wire frames, retaining each record's version.
+func loadFixture(path string) ([]link.Frame, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err

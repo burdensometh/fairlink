@@ -67,6 +67,9 @@ func Reconcile(history HistoryPage, probe link.ProbeReport) (Reconciliation, err
 	if probe.Malformed > 0 {
 		result.add(-1, "malformed", fmt.Sprintf("receiver reported %d malformed datagrams", probe.Malformed))
 	}
+	if probe.CRCFailures > 0 {
+		result.add(-1, "crc-failure", fmt.Sprintf("receiver reported %d datagrams failing CRC32C", probe.CRCFailures))
+	}
 
 	type sent struct {
 		packet *PacketEvent
@@ -81,7 +84,7 @@ func Reconcile(history HistoryPage, probe link.ProbeReport) (Reconciliation, err
 			continue
 		}
 		if event.Packet == nil || event.Feedback == nil || event.Feedback.Status != link.Accepted ||
-			event.Packet.Bytes <= 0 || event.Packet.Bytes > classify.MaxPacketBytes ||
+			event.Packet.Bytes <= 0 || event.Packet.Bytes > link.MaxWireBytes ||
 			event.Feedback.Bytes != event.Packet.Bytes || !validDigest(event.Packet.Digest) {
 			return result, fmt.Errorf("history event %d has inconsistent send feedback", event.ID)
 		}
@@ -143,7 +146,8 @@ func checkObservations(report link.ProbeReport) error {
 	previousOffset := int64(0)
 	for index, observation := range report.Events {
 		if observation.Bytes < classify.HeaderBytes+len(observation.Flow) ||
-			observation.Bytes > classify.MaxPacketBytes || observation.Mark > classify.MaxMark ||
+			observation.Bytes > link.MaxWireBytes || observation.Mark > classify.MaxMark ||
+			(observation.Version != link.WireVersion1 && observation.Version != link.WireVersion2) ||
 			!classify.ValidName(observation.Flow) || !validDigest(observation.Digest) {
 			return fmt.Errorf("invalid receive observation %d", index+1)
 		}
@@ -173,6 +177,7 @@ func sameDatagram(expected *PacketEvent, observed link.Observation) bool {
 	return expected.Flow == observed.Flow &&
 		expected.Sequence == observed.Sequence &&
 		expected.Mark == observed.Mark &&
+		expected.Version == observed.Version &&
 		expected.Bytes == observed.Bytes &&
 		expected.Digest == observed.Digest
 }

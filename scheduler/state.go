@@ -5,6 +5,7 @@ import (
 	"sort"
 
 	"fairlink/classify"
+	"fairlink/link"
 )
 
 type lane struct {
@@ -82,7 +83,7 @@ func configure(old *Scheduler, classes []Class, options Options) (*Scheduler, er
 		if old != nil {
 			previous := old.classes[name]
 			if previous != nil && previous.spec.FlowClass == class.FlowClass {
-				state.deficit = min(previous.deficit, class.Quantum+classify.MaxPacketBytes)
+				state.deficit = min(previous.deficit, class.Quantum+link.MaxWireBytes)
 				state.credited = previous.credited
 			}
 		}

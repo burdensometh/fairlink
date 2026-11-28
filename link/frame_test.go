@@ -60,17 +60,21 @@ func TestUDPReceiveCaptureAndReaderReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer writer.Close()
-	packet := classify.PacketEnvelope{Flow: "solo", Sequence: 44, Mark: 63, Body: []byte{0, 1, 2, 255}}
-	if feedback := writer.Send(ctx, packet); feedback.Status != Accepted || feedback.Bytes != packet.Size() {
+	envelope := classify.PacketEnvelope{Flow: "solo", Sequence: 44, Mark: 63, Body: []byte{0, 1, 2, 255}}
+	sent, err := V1Frame(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if feedback := writer.Send(ctx, sent); feedback.Status != Accepted || feedback.Bytes != sent.Size() {
 		t.Fatalf("send: %+v", feedback)
 	}
 	var wire bytes.Buffer
-	report, err := Capture(ctx, reader, CaptureOptions{Expected: 1, EventLimit: 1, Frames: NewFixtureWriter(&wire)})
-	if err != nil || report.Malformed != 0 || len(report.Events) != 1 || report.Events[0].Sequence != packet.Sequence {
+	report, err := Capture(ctx, reader, CaptureOptions{Expected: 1, EventLimit: 1, Frames: NewMixedFixtureWriter(&wire)})
+	if err != nil || report.Malformed != 0 || len(report.Events) != 1 || report.Events[0].Sequence != envelope.Sequence {
 		t.Fatalf("capture %+v %v", report, err)
 	}
 	got, err := ReadFixture(&wire)
-	if err != nil || !reflect.DeepEqual(got, []classify.PacketEnvelope{packet}) {
+	if err != nil || len(got) != 1 || !reflect.DeepEqual(got[0].PacketEnvelope, envelope) {
 		t.Fatalf("captured wire %+v %v", got, err)
 	}
 }

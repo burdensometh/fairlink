@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"fairlink/classify"
+	"fairlink/link"
 )
 
 const (
@@ -26,8 +27,8 @@ type Options struct {
 }
 
 func (o Options) Validate() error {
-	if o.ControlBurstBytes < classify.MaxPacketBytes || o.ControlBurstBytes > MaxControlBurst {
-		return fmt.Errorf("control burst must be %d–%d bytes", classify.MaxPacketBytes, MaxControlBurst)
+	if o.ControlBurstBytes < link.MaxWireBytes || o.ControlBurstBytes > MaxControlBurst {
+		return fmt.Errorf("control burst must be %d–%d bytes", link.MaxWireBytes, MaxControlBurst)
 	}
 	if o.RetryLimit < 0 || o.RetryLimit > 12 || o.RetryDelayMS < 1 || o.RetryDelayMS > 10_000 {
 		return fmt.Errorf("retry limit or delay out of bounds")

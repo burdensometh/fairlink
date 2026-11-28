@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"fairlink/classify"
+	"fairlink/link"
 	"fairlink/pacer"
 	"fairlink/queues"
 )
@@ -137,7 +138,7 @@ type ReplayReport struct {
 	History HistoryPage    `json:"history"`
 }
 
-func (s Scenario) CheckInputs(packets []classify.PacketEnvelope, replacements map[string]Config) error {
+func (s Scenario) CheckInputs(frames []link.Frame, replacements map[string]Config) error {
 	if err := s.validate(); err != nil {
 		return err
 	}
@@ -145,15 +146,15 @@ func (s Scenario) CheckInputs(packets []classify.PacketEnvelope, replacements ma
 	for i, action := range s.Actions {
 		switch action.Kind {
 		case ActionAdmit:
-			if action.First > len(packets) || action.Count > len(packets)-action.First {
+			if action.First > len(frames) || action.Count > len(frames)-action.First {
 				return fmt.Errorf("action %d: admit range is outside the fixture", i+1)
 			}
 			if action.Count > MaxReplayWork-work {
 				return fmt.Errorf("action %d: replay exceeds the total work budget", i+1)
 			}
 			work += action.Count
-			for _, packet := range packets[action.First : action.First+action.Count] {
-				if err := packet.Validate(); err != nil {
+			for _, frame := range frames[action.First : action.First+action.Count] {
+				if err := frame.Validate(); err != nil {
 					return fmt.Errorf("action %d: %w", i+1, err)
 				}
 			}
@@ -175,11 +176,13 @@ func (s Scenario) CheckInputs(packets []classify.PacketEnvelope, replacements ma
 	return nil
 }
 
-func Replay(ctx context.Context, engine *Engine, clock *pacer.ManualClock, scenario Scenario, packets []classify.PacketEnvelope, replacements map[string]Config) (ReplayReport, error) {
+// Replay drives the engine with the fixture's frames. Each frame keeps its
+// own wire version and payload, so a mixed fixture forwards mixed datagrams.
+func Replay(ctx context.Context, engine *Engine, clock *pacer.ManualClock, scenario Scenario, frames []link.Frame, replacements map[string]Config) (ReplayReport, error) {
 	if engine == nil || clock == nil || engine.clock != clock || !clock.Now().Equal(scenario.Start) {
 		return ReplayReport{}, fmt.Errorf("engine must use a manual clock initialized at scenario start")
 	}
-	if err := scenario.CheckInputs(packets, replacements); err != nil {
+	if err := scenario.CheckInputs(frames, replacements); err != nil {
 		return ReplayReport{}, err
 	}
 	report := ReplayReport{Actions: make([]ActionResult, 0, len(scenario.Actions))}
@@ -190,7 +193,7 @@ func Replay(ctx context.Context, engine *Engine, clock *pacer.ManualClock, scena
 			break
 		}
 		result := ActionResult{Index: i + 1, Kind: action.Kind}
-		err := replayAction(ctx, engine, clock, action, packets, replacements, &result)
+		err := replayAction(ctx, engine, clock, action, frames, replacements, &result)
 		result.At = clock.Now()
 		engine.mu.Lock()
 		result.Generation, result.Backlog = engine.generation, engine.queues.Depth()
@@ -206,14 +209,14 @@ func Replay(ctx context.Context, engine *Engine, clock *pacer.ManualClock, scena
 	return report, runErr
 }
 
-func replayAction(ctx context.Context, engine *Engine, clock *pacer.ManualClock, action Action, packets []classify.PacketEnvelope, replacements map[string]Config, result *ActionResult) error {
+func replayAction(ctx context.Context, engine *Engine, clock *pacer.ManualClock, action Action, frames []link.Frame, replacements map[string]Config, result *ActionResult) error {
 	switch action.Kind {
 	case ActionAdmit:
-		for _, packet := range packets[action.First : action.First+action.Count] {
+		for _, frame := range frames[action.First : action.First+action.Count] {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			admission, err := engine.Admit(packet)
+			admission, err := engine.Admit(frame)
 			if err != nil {
 				return err
 			}

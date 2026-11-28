@@ -13,14 +13,14 @@ func previewCommand(args []string, stdout, stderr io.Writer) error {
 	flags.SetOutput(stderr)
 	configPath := flags.String("config", "configs/v1.json", "v1 configuration to use")
 	previousPath := flags.String("previous", "", "compare selectors with this v1 configuration")
-	frames := flags.String("frames", "", "v1 wire fixture to classify")
+	framesPath := flags.String("frames", "", "wire fixture to classify (v1 or mixed v2)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
-	if flags.NArg() != 0 || *frames == "" {
+	if flags.NArg() != 0 || *framesPath == "" {
 		return errors.New("preview needs -frames")
 	}
 	config, err := control.LoadV1(*configPath)
@@ -35,11 +35,11 @@ func previewCommand(args []string, stdout, stderr io.Writer) error {
 		}
 		previous = &old
 	}
-	packets, err := loadFixture(*frames)
+	frames, err := loadFixture(*framesPath)
 	if err != nil {
 		return err
 	}
-	report, err := control.PreviewFixture(config, previous, packets)
+	report, err := control.PreviewFixture(config, previous, frames)
 	if err != nil {
 		return err
 	}

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"fairlink/classify"
+	"fairlink/link"
 	"fairlink/queues"
 )
 
@@ -16,18 +17,31 @@ type Admission struct {
 	Evicted int            `json:"evicted,omitempty"`
 }
 
-func (e *Engine) Admit(packet classify.PacketEnvelope) (Admission, error) {
-	return e.submit(context.Background(), packet, false)
+// AdmitV1 wraps an envelope into a version 1 frame and admits it. It keeps
+// the envelope-based entry point for callers and tests that do not carry
+// wire bytes.
+func (e *Engine) AdmitV1(packet classify.PacketEnvelope) (Admission, error) {
+	frame, err := link.V1Frame(packet)
+	if err != nil {
+		return Admission{}, err
+	}
+	return e.Admit(frame)
+}
+
+// Admit classifies and queues a complete wire frame. Byte accounting uses
+// the frame's actual forwarded size, including any v2 CRC32C trailer.
+func (e *Engine) Admit(frame link.Frame) (Admission, error) {
+	return e.submit(context.Background(), frame, false)
 }
 
 // Submit waits only for backpressure outcomes. A retry is classified using
 // the configuration active when it actually joins a queue.
-func (e *Engine) Submit(ctx context.Context, packet classify.PacketEnvelope) (Admission, error) {
-	return e.submit(ctx, packet, true)
+func (e *Engine) Submit(ctx context.Context, frame link.Frame) (Admission, error) {
+	return e.submit(ctx, frame, true)
 }
 
-func (e *Engine) submit(ctx context.Context, packet classify.PacketEnvelope, allowWait bool) (Admission, error) {
-	if err := packet.Validate(); err != nil {
+func (e *Engine) submit(ctx context.Context, frame link.Frame, allowWait bool) (Admission, error) {
+	if err := frame.Validate(); err != nil {
 		return Admission{}, err
 	}
 
@@ -45,17 +59,17 @@ func (e *Engine) submit(ctx context.Context, packet classify.PacketEnvelope, all
 			return Admission{}, ErrAdmissionClosed
 		}
 		now := e.clock.Now()
-		match := e.current.table.Lookup(packet)
+		match := e.current.table.Lookup(frame.PacketEnvelope)
 		if err := ctx.Err(); err != nil {
-			e.recordAdmission(packet, match, now, queues.Verdict{Reason: queues.BackpressureExpired}, waited)
+			e.recordAdmission(frame, match, now, queues.Verdict{Reason: queues.BackpressureExpired}, waited)
 			return Admission{Reason: queues.BackpressureExpired, Match: match}, err
 		}
-		verdict, err := e.queues.Enqueue(packet, match, now)
+		verdict, err := e.queues.Enqueue(frame, match, now)
 		if err != nil {
-			return Admission{}, fmt.Errorf("enqueue packet: %w", err)
+			return Admission{}, fmt.Errorf("enqueue frame: %w", err)
 		}
 		if !verdict.Reason.WouldBlock() || !allowWait {
-			e.recordAdmission(packet, match, now, verdict, waited)
+			e.recordAdmission(frame, match, now, verdict, waited)
 			return Admission{Reason: verdict.Reason, QueueID: verdict.ID, Match: match, Evicted: len(verdict.Evicted)}, nil
 		}
 
@@ -73,16 +87,16 @@ func (e *Engine) submit(ctx context.Context, packet classify.PacketEnvelope, all
 	}
 }
 
-func (e *Engine) recordAdmission(packet classify.PacketEnvelope, match classify.Match, now time.Time, verdict queues.Verdict, waited bool) {
+func (e *Engine) recordAdmission(frame link.Frame, match classify.Match, now time.Time, verdict queues.Verdict, waited bool) {
 	class := e.classMetrics[match.Class.Name]
-	size := packet.Size()
+	size := frame.Size()
 	e.totals.Received.add(size)
 	class.Received.add(size)
 	if waited {
 		e.totals.Waited++
 		class.Waited++
 	}
-	slot := queues.QueueSlot{ID: verdict.ID, Match: match, Packet: packet, QueuedAt: now}
+	slot := queues.QueueSlot{ID: verdict.ID, Frame: frame, Match: match, QueuedAt: now}
 	if verdict.Reason != queues.Admitted {
 		e.recordDrop(slot, now, 0, verdict.Reason, nil)
 		return

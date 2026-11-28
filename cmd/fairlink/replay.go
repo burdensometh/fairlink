@@ -61,7 +61,7 @@ func replay(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	if err != nil {
 		return fmt.Errorf("load initial config: %w", err)
 	}
-	packets, err := loadFixture(*fixture)
+	frames, err := loadFixture(*fixture)
 	if err != nil {
 		return fmt.Errorf("load wire fixture: %w", err)
 	}
@@ -86,6 +86,6 @@ func replay(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	}
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
-	report, runErr := control.Replay(ctx, engine, clock, scenario, packets, replacements)
+	report, runErr := control.Replay(ctx, engine, clock, scenario, frames, replacements)
 	return errors.Join(runErr, writeJSON(stdout, report))
 }

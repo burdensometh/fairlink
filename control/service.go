@@ -180,11 +180,17 @@ func (s *Service) receive(ctx context.Context) error {
 	var failure error
 	err := s.reader.Read(ctx, func(event link.ReceiveEvent) bool {
 		if event.Err != nil {
-			s.Engine.RecordMalformed(event.Bytes)
+			// A v2 checksum failure is metered separately and never reaches
+			// classification, a queue or the sender.
+			if errors.Is(event.Err, link.ErrFrameCRC) {
+				s.Engine.RecordCRCFailure(event.Bytes)
+			} else {
+				s.Engine.RecordMalformed(event.Bytes)
+			}
 			return true
 		}
 		admitContext, cancel := context.WithTimeout(ctx, s.Engine.AdmissionWait())
-		_, err := s.Engine.Submit(admitContext, event.Packet)
+		_, err := s.Engine.Submit(admitContext, event.Frame)
 		cancel()
 		switch {
 		case errors.Is(err, context.DeadlineExceeded):

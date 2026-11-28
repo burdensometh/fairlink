@@ -32,7 +32,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	expect := flags.Uint64("expect", 0, "stop when this number of valid datagrams arrives")
 	limit := flags.Int("events", 1024, "maximum individual observations in the report")
 	ready := flags.String("ready-file", "", "write the bound address to this JSON file")
-	capture := flags.String("frames", "", "also write valid received datagrams as a v1 wire fixture")
+	capture := flags.String("frames", "", "also write valid received datagrams as a wire fixture (v1 and v2 records)")
 	timeout := flags.Duration("timeout", 10*time.Second, "wall-clock receive deadline")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -59,7 +59,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		defer file.Close()
-		options.Frames = link.NewFixtureWriter(file)
+		options.Frames = link.NewMixedFixtureWriter(file)
 	}
 	if *ready != "" {
 		if err := publishReady(*ready, reader.Addr()); err != nil {

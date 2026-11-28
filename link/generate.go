@@ -26,9 +26,12 @@ type StreamPlan struct {
 }
 
 type TrafficPlan struct {
-	Version int          `json:"version"`
-	Seed    uint64       `json:"seed"`
-	Streams []StreamPlan `json:"streams"`
+	// EncodeVersion selects the wire format for generated frames: 1 (the
+	// default) or 2 (CRC32C-trailer frames).
+	Version       int          `json:"version"`
+	EncodeVersion uint8        `json:"encode_version,omitempty"`
+	Seed          uint64       `json:"seed"`
+	Streams       []StreamPlan `json:"streams"`
 }
 
 func ReadPlan(reader io.Reader) (TrafficPlan, error) {
@@ -52,9 +55,23 @@ func ReadPlan(reader io.Reader) (TrafficPlan, error) {
 	return plan, err
 }
 
+func (p TrafficPlan) wireVersion() (uint8, error) {
+	switch p.EncodeVersion {
+	case 0, WireVersion1:
+		return WireVersion1, nil
+	case WireVersion2:
+		return WireVersion2, nil
+	default:
+		return 0, fmt.Errorf("encode_version must be 1 or 2")
+	}
+}
+
 func (p TrafficPlan) totalFrames() (int, error) {
 	if p.Version != PlanVersion || len(p.Streams) == 0 || len(p.Streams) > MaxPlanStreams {
 		return 0, fmt.Errorf("plan must be version 1 and contain 1–%d streams", MaxPlanStreams)
+	}
+	if _, err := p.wireVersion(); err != nil {
+		return 0, err
 	}
 	names := make(map[string]struct{}, len(p.Streams))
 	total := 0
@@ -129,7 +146,8 @@ func (s *streamState) packet(body []byte) classify.PacketEnvelope {
 }
 
 // Generate writes entire datagrams in stream order, one per active stream
-// each pass. The v1 algorithm and seed make the fixture byte-reproducible.
+// each pass. The v1 algorithm and seed make the payload bytes
+// byte-reproducible; wire accounting uses each frame's real forwarded size.
 func Generate(ctx context.Context, plan TrafficPlan, writer *FixtureWriter) (FixtureVolume, error) {
 	total, err := plan.totalFrames()
 	if err != nil {
@@ -137,6 +155,10 @@ func Generate(ctx context.Context, plan TrafficPlan, writer *FixtureWriter) (Fix
 	}
 	if writer == nil {
 		return FixtureVolume{}, fmt.Errorf("fixture writer is required")
+	}
+	version, err := plan.wireVersion()
+	if err != nil {
+		return FixtureVolume{}, err
 	}
 	states := make([]streamState, 0, len(plan.Streams))
 	active := make([]int, 0, len(plan.Streams))
@@ -154,16 +176,20 @@ func Generate(ctx context.Context, plan TrafficPlan, writer *FixtureWriter) (Fix
 				return result, err
 			}
 			state := &states[index]
-			packet := state.packet(body[:state.plan.PayloadBytes])
-			if err := writer.Append(packet); err != nil {
+			envelope := state.packet(body[:state.plan.PayloadBytes])
+			frame, err := encodePlannedFrame(envelope, version)
+			if err != nil {
+				return result, err
+			}
+			if err := writer.AppendFrame(frame); err != nil {
 				return result, err
 			}
 			stream := &result.Streams[index]
 			stream.Packets++
-			stream.Last = packet.Sequence
-			stream.Bytes += packet.Size()
+			stream.Last = envelope.Sequence
+			stream.Bytes += frame.Size()
 			result.Packets++
-			result.Bytes += packet.Size()
+			result.Bytes += frame.Size()
 			if state.generated < state.plan.Count {
 				next = append(next, index)
 			}
@@ -171,4 +197,11 @@ func Generate(ctx context.Context, plan TrafficPlan, writer *FixtureWriter) (Fix
 		active = next
 	}
 	return result, nil
+}
+
+func encodePlannedFrame(envelope classify.PacketEnvelope, version uint8) (Frame, error) {
+	if version == WireVersion2 {
+		return V2Frame(envelope)
+	}
+	return V1Frame(envelope)
 }

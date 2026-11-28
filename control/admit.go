@@ -10,10 +10,11 @@ import (
 )
 
 type Admission struct {
-	Reason  queues.Reason  `json:"reason"`
-	QueueID uint64         `json:"queue_id,omitempty"`
-	Match   classify.Match `json:"match"`
-	Evicted int            `json:"evicted,omitempty"`
+	Reason    queues.Reason          `json:"reason"`
+	QueueID   uint64                 `json:"queue_id,omitempty"`
+	Match     classify.Match         `json:"match"`
+	Evicted   int                    `json:"evicted,omitempty"`
+	Reclaimed []queues.ReclaimedSlot `json:"reclaimed,omitempty"`
 }
 
 func (e *Engine) Admit(packet classify.PacketEnvelope) (Admission, error) {
@@ -56,7 +57,10 @@ func (e *Engine) submit(ctx context.Context, packet classify.PacketEnvelope, all
 		}
 		if !verdict.Reason.WouldBlock() || !allowWait {
 			e.recordAdmission(packet, match, now, verdict, waited)
-			return Admission{Reason: verdict.Reason, QueueID: verdict.ID, Match: match, Evicted: len(verdict.Evicted)}, nil
+			return Admission{
+				Reason: verdict.Reason, QueueID: verdict.ID, Match: match,
+				Evicted: len(verdict.Evicted), Reclaimed: verdict.Reclaimed,
+			}, nil
 		}
 
 		if !waited {
@@ -92,8 +96,13 @@ func (e *Engine) recordAdmission(packet classify.PacketEnvelope, match classify.
 	for _, evicted := range verdict.Evicted {
 		e.recordDrop(evicted, now, 0, queues.EvictedHead, nil)
 	}
+	for _, victim := range verdict.Reclaimed {
+		// Each sacrifice keeps its owning class and the reclaim reason so the
+		// drop is auditable against the queue that gave up borrowable space.
+		e.recordDrop(victim.Slot, now, 0, victim.Reason, nil)
+	}
 	e.packetEvent(now, EventEnqueued, slot, 0, "", nil)
-	if len(verdict.Evicted) != 0 {
+	if len(verdict.Evicted) != 0 || len(verdict.Reclaimed) != 0 {
 		e.notifyAdmissions()
 	}
 	e.notifyScheduler()

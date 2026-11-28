@@ -22,12 +22,14 @@ type QueueSlot struct {
 }
 
 type Verdict struct {
-	Reason  Reason
-	ID      uint64
-	Evicted []QueueSlot
+	Reason    Reason
+	ID        uint64
+	Evicted   []QueueSlot
+	Reclaimed []ReclaimedSlot
 }
 
 type classQueue struct {
+	name   string
 	policy Policy
 	ring   ring
 	bytes  int
@@ -35,11 +37,12 @@ type classQueue struct {
 
 // Store is owned by the engine's serialization lock.
 type Store struct {
-	classes map[string]*classQueue
-	global  Limits
-	nextID  uint64
-	packets int
-	bytes   int
+	classes      map[string]*classQueue
+	global       Limits
+	nextID       uint64
+	packets      int
+	bytes        int
+	reservations bool
 }
 
 func New(global Limits, policies map[string]Policy) (*Store, error) {
@@ -66,7 +69,12 @@ func (s *Store) Enqueue(p classify.PacketEnvelope, match classify.Match, now tim
 	globalFits := s.global.holds(s.packets+1, s.bytes+size)
 	verdict := Verdict{Reason: Admitted}
 
-	if !classFits || !globalFits {
+	// Reservation reclaim applies only when the class limit itself has room,
+	// the arrival stays within the contracted minimum, and only the global
+	// shared space is full. Every other failure keeps the existing policy.
+	reclaiming := classFits && !globalFits && s.reservations && withinReservation(queue, size)
+
+	if !classFits || (!globalFits && !reclaiming) {
 		switch queue.policy.Overflow {
 		case Backpressure:
 			verdict.Reason = WouldBlockGlobal
@@ -81,6 +89,9 @@ func (s *Store) Enqueue(p classify.PacketEnvelope, match classify.Match, now tim
 			}
 			return verdict, nil
 		case DropHead:
+			// Drop-head may only evict heads of the arriving class. The plan
+			// is evaluated in full before any packet is touched, so a failed
+			// admission leaves the queue unchanged.
 			count, possible := s.planEviction(queue, size)
 			if !possible {
 				return Verdict{Reason: GlobalLimit}, nil
@@ -90,6 +101,22 @@ func (s *Store) Enqueue(p classify.PacketEnvelope, match classify.Match, now tim
 				verdict.Evicted = append(verdict.Evicted, s.removeFront(queue))
 			}
 		}
+	}
+
+	if reclaiming {
+		// Reclaim explicitly borrowable tail backlog from the other queues to
+		// honor the class reservation. The plan runs before any mutation, so
+		// an impossible reclaim leaves every original queue untouched.
+		plan, possible := s.planReclaim(queue, size)
+		if !possible {
+			switch queue.policy.Overflow {
+			case Backpressure:
+				return Verdict{Reason: WouldBlockGlobal}, nil
+			default:
+				return Verdict{Reason: GlobalLimit}, nil
+			}
+		}
+		verdict.Reclaimed = s.reclaim(plan)
 	}
 
 	s.nextID++
@@ -167,6 +194,7 @@ func (s *Store) CanReconfigure(global Limits, policies map[string]Policy) error 
 	if !global.holds(s.packets, s.bytes) {
 		return fmt.Errorf("new global limits cannot hold existing backlog")
 	}
+	reservedPackets, reservedBytes := 0, 0
 	names := make([]string, 0, len(s.classes)+len(policies))
 	for name := range s.classes {
 		if _, stays := policies[name]; !stays {
@@ -192,6 +220,14 @@ func (s *Store) CanReconfigure(global Limits, policies map[string]Policy) error 
 		if queue != nil && !policy.Limits.holds(queue.ring.count, queue.bytes) {
 			return fmt.Errorf("new limits for queue %q cannot hold existing backlog", name)
 		}
+		if policy.Reserved != nil {
+			reservedPackets += policy.Reserved.Packets
+			reservedBytes += policy.Reserved.Bytes
+		}
+	}
+	if reservedPackets > global.Packets || reservedBytes > global.Bytes {
+		return fmt.Errorf("queue reservations total %d packets / %d bytes and exceed global limits %d packets / %d bytes",
+			reservedPackets, reservedBytes, global.Packets, global.Bytes)
 	}
 	return nil
 }
@@ -200,6 +236,7 @@ func (s *Store) Reconfigure(global Limits, policies map[string]Policy) error {
 	if err := s.CanReconfigure(global, policies); err != nil {
 		return err
 	}
+	s.reservations = false
 	for name := range s.classes {
 		if _, found := policies[name]; !found {
 			delete(s.classes, name)
@@ -208,10 +245,14 @@ func (s *Store) Reconfigure(global Limits, policies map[string]Policy) error {
 	for name, policy := range policies {
 		queue := s.classes[name]
 		if queue == nil {
-			queue = &classQueue{}
+			queue = &classQueue{name: name}
 			s.classes[name] = queue
 		}
+		queue.name = name
 		queue.policy = policy
+		if policy.Reserved != nil {
+			s.reservations = true
+		}
 	}
 	s.global = global
 	return nil
@@ -225,6 +266,8 @@ type Depth struct {
 type ClassDepth struct {
 	Class string `json:"class"`
 	Depth
+	Reserved         *Depth `json:"reserved,omitempty"`
+	Borrowed         Depth  `json:"borrowed"`
 	HeadID           uint64 `json:"head_id,omitempty"`
 	OldestAgeNanos   int64  `json:"oldest_age_ns,omitempty"`
 	HeadGeneration   uint64 `json:"head_generation,omitempty"`
@@ -240,6 +283,13 @@ func (s *Store) Snapshot(now time.Time) []ClassDepth {
 	depths := make([]ClassDepth, 0, len(s.classes))
 	for name, queue := range s.classes {
 		depth := ClassDepth{Class: name, Depth: Depth{Packets: queue.ring.count, Bytes: queue.bytes}}
+		// Borrowed is the reclaimable tail: everything above the reservation,
+		// or the whole backlog for a class without a reservation.
+		depth.Borrowed = queue.borrowedDepth()
+		if queue.policy.Reserved != nil {
+			reserved := Depth{Packets: queue.policy.Reserved.Packets, Bytes: queue.policy.Reserved.Bytes}
+			depth.Reserved = &reserved
+		}
 		if slot, found := queue.ring.front(); found {
 			depth.HeadID = slot.ID
 			depth.OldestAgeNanos = max(0, now.Sub(slot.QueuedAt).Nanoseconds())

@@ -116,12 +116,21 @@ func (c Config) compile(generation uint64) (*compiledConfig, error) {
 		wait:     time.Duration(c.AdmissionWaitMS) * time.Millisecond,
 	}
 
+	reservedPackets, reservedBytes := 0, 0
 	routes := make([]classify.FlowClass, 0, len(c.Classes))
 	for _, entry := range c.Classes {
 		if err := config.addClass(entry); err != nil {
 			return nil, err
 		}
+		if entry.Queue.Reserved != nil {
+			reservedPackets += entry.Queue.Reserved.Packets
+			reservedBytes += entry.Queue.Reserved.Bytes
+		}
 		routes = append(routes, entry.FlowClass)
+	}
+	if reservedPackets > c.GlobalQueue.Packets || reservedBytes > c.GlobalQueue.Bytes {
+		return nil, fmt.Errorf("queue reservations total %d packets / %d bytes and exceed global_queue %d packets / %d bytes",
+			reservedPackets, reservedBytes, c.GlobalQueue.Packets, c.GlobalQueue.Bytes)
 	}
 	table, err := classify.Compile(generation, routes, c.Rules, c.DefaultClass)
 	if err != nil {

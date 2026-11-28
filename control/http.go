@@ -20,6 +20,7 @@ func (e *Engine) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/config", e.configHTTP)
 	mux.HandleFunc("GET /v1/classify", e.explainHTTP)
 	mux.HandleFunc("PUT /v1/config", e.reloadHTTP)
+	mux.HandleFunc("POST /v1/config/preflight", e.preflightHTTP)
 	mux.HandleFunc("POST /v1/pause", e.pauseHTTP)
 	mux.HandleFunc("POST /v1/resume", e.resumeHTTP)
 
@@ -168,6 +169,30 @@ func (e *Engine) reloadHTTP(w http.ResponseWriter, r *http.Request) {
 			Generation uint64 `json:"generation"`
 		}{Generation: generation})
 	}
+}
+
+// preflightHTTP is the read-only twin of reloadHTTP: it judges the candidate
+// against the live generation and backlog without the control opt-in header,
+// because the verdict itself never changes state.
+func (e *Engine) preflightHTTP(w http.ResponseWriter, r *http.Request) {
+	contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || contentType != "application/json" {
+		writeError(w, http.StatusUnsupportedMediaType, "use application/json")
+		return
+	}
+	expected, err := parseGeneration(r.Header.Get("If-Match"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	config, err := ReadV1(r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	report := e.Preflight(config, expected)
+	w.Header().Set("ETag", generationTag(report.Generation))
+	writeJSON(w, http.StatusOK, report)
 }
 
 func allowControlMutation(w http.ResponseWriter, r *http.Request) bool {

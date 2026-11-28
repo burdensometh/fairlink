@@ -160,12 +160,38 @@ func (s *Store) Pending(name string) bool {
 	return queue != nil && queue.ring.count != 0
 }
 
-func (s *Store) CanReconfigure(global Limits, policies map[string]Policy) error {
+type ConflictKind string
+
+const (
+	// ConflictLimits marks packet or byte caps that cannot hold the backlog.
+	ConflictLimits ConflictKind = "limits"
+	// ConflictRemove marks the removal of a queue that still holds packets.
+	ConflictRemove ConflictKind = "remove"
+)
+
+// Conflict is one way a queue reconfiguration disagrees with the queued
+// backlog. An empty Queue names the global scope.
+type Conflict struct {
+	Kind   ConflictKind
+	Queue  string
+	Detail string
+}
+
+func (c Conflict) Error() string {
+	return c.Detail
+}
+
+// ReconfigureConflicts validates the proposed limits and lists every
+// disagreement with the currently queued backlog in a stable order. A
+// non-nil error is a validation failure, not a backlog conflict; collection
+// stops at the first one.
+func (s *Store) ReconfigureConflicts(global Limits, policies map[string]Policy) ([]Conflict, error) {
 	if err := global.Validate(); err != nil {
-		return err
+		return nil, err
 	}
+	var conflicts []Conflict
 	if !global.holds(s.packets, s.bytes) {
-		return fmt.Errorf("new global limits cannot hold existing backlog")
+		conflicts = append(conflicts, Conflict{Kind: ConflictLimits, Detail: "new global limits cannot hold existing backlog"})
 	}
 	names := make([]string, 0, len(s.classes)+len(policies))
 	for name := range s.classes {
@@ -182,18 +208,34 @@ func (s *Store) CanReconfigure(global Limits, policies map[string]Policy) error 
 		queue := s.classes[name]
 		if !stays {
 			if queue.ring.count != 0 {
-				return fmt.Errorf("cannot remove queue %q with backlog", name)
+				conflicts = append(conflicts, Conflict{
+					Kind:   ConflictRemove,
+					Queue:  name,
+					Detail: fmt.Sprintf("cannot remove queue %q with backlog", name),
+				})
 			}
 			continue
 		}
 		if err := policy.Validate(); err != nil {
-			return fmt.Errorf("queue %q: %w", name, err)
+			return conflicts, fmt.Errorf("queue %q: %w", name, err)
 		}
 		if queue != nil && !policy.Limits.holds(queue.ring.count, queue.bytes) {
-			return fmt.Errorf("new limits for queue %q cannot hold existing backlog", name)
+			conflicts = append(conflicts, Conflict{
+				Kind:   ConflictLimits,
+				Queue:  name,
+				Detail: fmt.Sprintf("new limits for queue %q cannot hold existing backlog", name),
+			})
 		}
 	}
-	return nil
+	return conflicts, nil
+}
+
+func (s *Store) CanReconfigure(global Limits, policies map[string]Policy) error {
+	conflicts, err := s.ReconfigureConflicts(global, policies)
+	if len(conflicts) != 0 {
+		return conflicts[0]
+	}
+	return err
 }
 
 func (s *Store) Reconfigure(global Limits, policies map[string]Policy) error {

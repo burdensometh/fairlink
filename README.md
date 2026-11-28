@@ -35,7 +35,7 @@ Port zero selects an ephemeral listener port. Both commands support `-ready-file
 | `pacer` | `TokenLedger.Check`, `Reserve`, `Settle`, `Pause`, `Resume` |
 | `scheduler` | `Scheduler.Choose` and `Settle` |
 | `link` | `UDPReader.Read`, `UDPWriter.Send`, `Capture` |
-| `control` | `OpenService`, `Engine.Admit`, `Run`, `Step`, `Reload`, `Snapshot` |
+| `control` | `OpenService`, `Engine.Admit`, `Run`, `Step`, `Reload`, `Preflight`, `Snapshot` |
 
 Ingress validates the wire header before classification. Rules match in file order and may test a flow prefix, a mark, or both. The first matching rule wins, with the default class used when no rule matches. Each queued packet holds its admission generation, class, group, priority, and queue ID.
 
@@ -59,11 +59,14 @@ Use the numeric HTTP address printed by the service. Mutations require `X-Fairli
 | `GET /v1/config` | Active v1 rules, limits and rates |
 | `GET /v1/classify?flow=voice-1&mark=10` | Rule trace and classification generation for this input |
 | `PUT /v1/config` | Validate and activate a complete v1 configuration |
+| `POST /v1/config/preflight` | Read-only verdict on a candidate v1 configuration against the live generation and backlog |
 | `POST /v1/pause`, `POST /v1/resume` | Suspend and resume scheduling |
 
 ```sh
 curl -fsS http://127.0.0.1:31322/v1/config
 curl -fsS -X POST -H 'X-Fairlink-Control: 1' http://127.0.0.1:31322/v1/pause
+curl -fsS -X POST -H 'Content-Type: application/json' --data-binary @configs/v1-slower.json \
+  http://127.0.0.1:31322/v1/config/preflight
 curl -fsS -X PUT -H 'X-Fairlink-Control: 1' -H 'If-Match: "1"' \
   -H 'Content-Type: application/json' --data-binary @configs/v1-slower.json \
   http://127.0.0.1:31322/v1/config
@@ -71,6 +74,8 @@ curl -fsS -X POST -H 'X-Fairlink-Control: 1' http://127.0.0.1:31322/v1/resume
 ```
 
 Reload is atomic. Existing packets remain in their original class and carry their original rule generation. Rates and scheduler settings apply at the switch, subject to existing balances. New buckets begin empty on reload, and retained buckets keep credit subject to the new capacity. Removing a class with queued data, changing its group or priority, and setting limits below existing depth all fail with a conflict. New traffic may join a different class after a rule change, so both classes can have packets from the same flow and per-flow order can cross the class boundary. FIFO is scoped to each class queue.
+
+Preflight judges a candidate against the same active generation and current backlog a commit would see, but is read-only: it needs no control header and never moves the event cursor, token balances, or queues. Its response carries the generation and event cursor it judged against — together the validation version, also surfaced as the response `ETag` for a later `If-Match` — the observed backlog, and either `committable` or every conflicting limit, class removal, or regrouping. A verdict goes stale as soon as the generation or event cursor advances, so a commit is always re-judged against the live state; a commit that conflicts after a passing preflight keeps the active configuration and reports the actual conflict.
 
 Snapshot receive and loss counters describe datagrams handled by Fairlink. Malformed inputs have separate counters, with byte counts capped at the receive buffer for oversized inputs. Probe forward gaps count jumps observed at arrival. Duplicate detection is exact within its 128-sequence window. Per-class lifetime byte share uses all sent bytes as its denominator, including bytes from classes subsequently removed. Reload preserves the global counters and moves removed class counters to a retired aggregate.
 

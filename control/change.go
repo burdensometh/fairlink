@@ -24,14 +24,12 @@ func (e *Engine) Reload(config Config, expected uint64) (uint64, error) {
 	if err != nil {
 		return e.generation, err
 	}
-	for _, entry := range e.current.config.Classes {
-		name := entry.Name
-		if e.queues.Pending(name) && next.byName[name] != entry.FlowClass {
-			return e.generation, fmt.Errorf("%w: class %q cannot change group or priority", ErrBacklog, name)
-		}
-	}
-	if err := e.queues.CanReconfigure(config.GlobalQueue, next.policies); err != nil {
+	conflicts, err := e.backlogConflicts(config, next)
+	if err != nil {
 		return e.generation, fmt.Errorf("%w: %v", ErrBacklog, err)
+	}
+	if len(conflicts) != 0 {
+		return e.generation, fmt.Errorf("%w: %s", ErrBacklog, conflicts[0].Details)
 	}
 	now := e.clock.Now()
 	budget, err := e.ledger.Reconfigured(next.topology, now)

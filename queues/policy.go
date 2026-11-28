@@ -59,6 +59,7 @@ const (
 	WouldBlockClass     Reason = "would-block-class"
 	WouldBlockGlobal    Reason = "would-block-global"
 	BackpressureExpired Reason = "backpressure-expired"
+	AdmissionClosed     Reason = "admission-closed"
 	TransportRejected   Reason = "transport-rejected"
 )
 

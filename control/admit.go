@@ -37,12 +37,37 @@ func (e *Engine) submit(ctx context.Context, packet classify.PacketEnvelope, all
 	defer func() {
 		if waited {
 			e.waiting--
+			if !e.admissionOpen {
+				// The scheduler may be waiting only for this admission to
+				// resolve before it can finish a shutdown drain.
+				e.notifyScheduler()
+			}
 		}
 	}()
 
 	for {
 		if !e.admissionOpen {
-			return Admission{}, ErrAdmissionClosed
+			if !waited {
+				return Admission{}, ErrAdmissionClosed
+			}
+			// The datagram was already decoded and classified and is blocked
+			// under backpressure. Shutdown may have won the race to wake it.
+			// Give it one last chance to take space released by in-flight
+			// dispatch: if it fits, it becomes ordinary backlog and is drained
+			// exactly once. Otherwise it terminates with shutdown, accounted
+			// separately from a wait timeout.
+			now := e.clock.Now()
+			match := e.current.table.Lookup(packet)
+			verdict, err := e.queues.Enqueue(packet, match, now)
+			if err != nil {
+				return Admission{}, fmt.Errorf("enqueue packet: %w", err)
+			}
+			if verdict.Reason != queues.Admitted && verdict.Reason.WouldBlock() {
+				e.recordAdmission(packet, match, now, queues.Verdict{Reason: queues.AdmissionClosed}, waited)
+				return Admission{Reason: queues.AdmissionClosed, Match: match}, ErrAdmissionClosed
+			}
+			e.recordAdmission(packet, match, now, verdict, waited)
+			return Admission{Reason: verdict.Reason, QueueID: verdict.ID, Match: match, Evicted: len(verdict.Evicted)}, nil
 		}
 		now := e.clock.Now()
 		match := e.current.table.Lookup(packet)

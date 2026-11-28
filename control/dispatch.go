@@ -184,7 +184,10 @@ func (e *Engine) Run(ctx context.Context) error {
 	}()
 	for {
 		e.mu.Lock()
-		done := !e.admissionOpen && e.queues.Depth().Packets == 0
+		// A waiting admission may still join the backlog after a shutdown
+		// notification, so the loop can only finish once no admission is
+		// blocked and the queue is empty.
+		done := !e.admissionOpen && e.queues.Depth().Packets == 0 && e.waiting == 0
 		if done {
 			e.mu.Unlock()
 			return nil

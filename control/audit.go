@@ -79,7 +79,7 @@ func auditTraffic(traffic Traffic, depth queues.Depth) error {
 		case queues.EvictedHead, queues.TransportRejected:
 			err = errors.Join(err, addVolume(&processed, volume))
 		case queues.ClassLimit, queues.GlobalLimit, queues.PacketTooLarge, queues.WouldBlockClass,
-			queues.WouldBlockGlobal, queues.BackpressureExpired:
+			queues.WouldBlockGlobal, queues.BackpressureExpired, queues.AdmissionClosed:
 			err = errors.Join(err, addVolume(&admitted, volume))
 		default:
 			err = errors.Join(err, fmt.Errorf("unknown drop reason %q", reason))

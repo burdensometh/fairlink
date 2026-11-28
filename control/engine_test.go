@@ -200,6 +200,193 @@ func TestBlockedAdmissionReclassifiesAfterReload(t *testing.T) {
 	}
 }
 
+func waitUntil(t *testing.T, engine *control.Engine, ready func(control.Snapshot) bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if ready(engine.Snapshot()) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("wait condition was never reached")
+}
+
+func singlePacketVoice(t *testing.T) control.Config {
+	t.Helper()
+	config := baseline(t)
+	for i := range config.Classes {
+		if config.Classes[i].Name == "voice" {
+			config.Classes[i].Queue.Limits.Packets = 1
+		}
+	}
+	return config
+}
+
+// A datagram that already decoded, classified, and blocked under
+// backpressure must still be counted as received with its real bytes and
+// class when shutdown wins the wakeup race. Its terminal reason is distinct
+// from a wait timeout.
+func TestShutdownAccountsWaitingAdmissionAsClosed(t *testing.T) {
+	engine, err := control.NewEngine(singlePacketVoice(t), pacer.WallClock{}, link.SendFunc(acceptInMemory), control.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := packet("voice", 14, 1)
+	second := packet("voice", 14, 2)
+	add(t, engine, first)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type outcome struct {
+		admission control.Admission
+		err       error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		admission, err := engine.Submit(ctx, second)
+		done <- outcome{admission, err}
+	}()
+	waitUntil(t, engine, func(s control.Snapshot) bool { return s.Waiting == 1 })
+
+	engine.CloseAdmission()
+
+	var got outcome
+	select {
+	case got = <-done:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("shutdown did not wake the waiting admission")
+	}
+	if !errors.Is(got.err, control.ErrAdmissionClosed) || got.admission.Reason != queues.AdmissionClosed {
+		t.Fatalf("shutdown outcome: %+v %v", got.admission, got.err)
+	}
+	snapshot := engine.Snapshot()
+	if err := snapshot.Audit(); err != nil {
+		t.Fatalf("audit: %v", err)
+	}
+	wantBytes := uint64(first.Size() + second.Size())
+	if snapshot.Totals.Received != (control.Volume{Packets: 2, Bytes: wantBytes}) {
+		t.Fatalf("received: %+v", snapshot.Totals.Received)
+	}
+	if closed := snapshot.Totals.Dropped[queues.AdmissionClosed]; closed != (control.Volume{Packets: 1, Bytes: uint64(second.Size())}) {
+		t.Fatalf("shutdown drop: %+v", closed)
+	}
+	if expired, found := snapshot.Totals.Dropped[queues.BackpressureExpired]; found {
+		t.Fatalf("shutdown reported as timeout: %+v", expired)
+	}
+	if snapshot.Totals.Waited != 1 || snapshot.Waiting != 0 || snapshot.Backlog.Packets != 1 {
+		t.Fatalf("counters: waited %d waiting %d backlog %+v", snapshot.Totals.Waited, snapshot.Waiting, snapshot.Backlog)
+	}
+	classes := map[string]control.ClassMetrics{}
+	for _, class := range snapshot.Classes {
+		classes[class.Class] = class
+	}
+	if voice := classes["voice"]; voice.Lifetime.Received.Packets != 2 ||
+		voice.Lifetime.Dropped[queues.AdmissionClosed].Packets != 1 {
+		t.Fatalf("per-class accounting: %+v", voice.Lifetime)
+	}
+}
+
+// A wait timeout is recorded separately from a shutdown termination even
+// though both happen while the same datagram is blocked.
+func TestBackpressureExpiryIsNotAdmissionClosed(t *testing.T) {
+	engine, err := control.NewEngine(singlePacketVoice(t), pacer.WallClock{}, link.SendFunc(acceptInMemory), control.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := packet("voice", 14, 1)
+	second := packet("voice", 14, 2)
+	add(t, engine, first)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	type outcome struct {
+		admission control.Admission
+		err       error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		admission, err := engine.Submit(ctx, second)
+		done <- outcome{admission, err}
+	}()
+	waitUntil(t, engine, func(s control.Snapshot) bool { return s.Waiting == 1 })
+
+	cancel()
+
+	var got outcome
+	select {
+	case got = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled wait did not return")
+	}
+	if !errors.Is(got.err, context.Canceled) || got.admission.Reason != queues.BackpressureExpired {
+		t.Fatalf("timeout outcome: %+v %v", got.admission, got.err)
+	}
+	snapshot := engine.Snapshot()
+	if err := snapshot.Audit(); err != nil {
+		t.Fatalf("audit: %v", err)
+	}
+	if expired := snapshot.Totals.Dropped[queues.BackpressureExpired]; expired.Packets != 1 {
+		t.Fatalf("timeout drop: %+v", expired)
+	}
+	if closed, found := snapshot.Totals.Dropped[queues.AdmissionClosed]; found {
+		t.Fatalf("timeout reported as shutdown: %+v", closed)
+	}
+	if snapshot.Totals.Received.Packets != 2 || snapshot.Totals.Waited != 1 {
+		t.Fatalf("timeout counters: %+v", snapshot.Totals)
+	}
+}
+
+// When dispatch frees queue space first, the waiting datagram joins the
+// backlog once and the shutdown drain sends it exactly once.
+func TestShutdownDrainsReleasedAdmissionOnce(t *testing.T) {
+	engine, err := control.NewEngine(singlePacketVoice(t), pacer.WallClock{}, link.SendFunc(acceptInMemory), control.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := packet("voice", 14, 1)
+	second := packet("voice", 14, 2)
+	add(t, engine, first)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type outcome struct {
+		admission control.Admission
+		err       error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		admission, err := engine.Submit(ctx, second)
+		done <- outcome{admission, err}
+	}()
+	waitUntil(t, engine, func(s control.Snapshot) bool { return s.Waiting == 1 })
+
+	step(t, engine, control.Sent)
+	waitUntil(t, engine, func(s control.Snapshot) bool { return s.Waiting == 0 && s.Backlog.Packets == 1 })
+
+	var got outcome
+	select {
+	case got = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("released admission did not return")
+	}
+	if got.err != nil || got.admission.Reason != queues.Admitted {
+		t.Fatalf("release outcome: %+v %v", got.admission, got.err)
+	}
+
+	engine.CloseAdmission()
+	step(t, engine, control.Sent)
+
+	snapshot := engine.Snapshot()
+	if err := snapshot.Audit(); err != nil {
+		t.Fatalf("audit: %v", err)
+	}
+	if snapshot.Totals.Received.Packets != 2 || snapshot.Totals.Enqueued.Packets != 2 ||
+		snapshot.Totals.Sent.Packets != 2 || snapshot.Backlog.Packets != 0 || len(snapshot.Totals.Dropped) != 0 {
+		t.Fatalf("released admission accounting: %+v backlog %+v", snapshot.Totals, snapshot.Backlog)
+	}
+}
+
 func TestRealServiceAndIndependentCapture(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	probe, err := link.ListenUDP("127.0.0.1:0")

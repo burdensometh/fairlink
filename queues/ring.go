@@ -46,3 +46,23 @@ func (r *ring) pop() QueueSlot {
 	}
 	return slot
 }
+
+// removeAt detaches one slot while preserving the order of the others. The
+// per-class queue is bounded, so the linear shift is acceptable; removing the
+// front is the common case and stays constant time.
+func (r *ring) removeAt(offset int) QueueSlot {
+	if offset == 0 {
+		return r.pop()
+	}
+	slot := r.at(offset)
+	for index := offset; index < r.count-1; index++ {
+		r.setAt(index, r.at(index+1))
+	}
+	r.setAt(r.count-1, QueueSlot{})
+	r.count--
+	return slot
+}
+
+func (r *ring) setAt(offset int, slot QueueSlot) {
+	r.slots[(r.head+offset)%len(r.slots)] = slot
+}

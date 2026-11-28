@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -324,5 +325,250 @@ func TestCheckpointWindowRoundTrip(t *testing.T) {
 	}
 	if _, err := control.Between(after, before); err == nil {
 		t.Fatal("accepted reversed measurements")
+	}
+}
+
+func TestOrderedReclassWaitsForLegacyStockButKeepsOtherFlowsMoving(t *testing.T) {
+	start := time.Unix(1, 0)
+	clock := pacer.NewManualClock(start)
+	initial := baseline(t)
+	initial.OrderedReclass = true
+	engine, err := control.NewEngine(initial, clock, link.SendFunc(acceptInMemory), control.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := add(t, engine, packet("mixed", 14, 1))
+	if old.Match.Class.Name != "bulk" {
+		t.Fatalf("pre-switch class: %+v", old.Match)
+	}
+	// An unrelated flow must not be blocked by the pending handoff.
+	add(t, engine, packet("voice-9", 10, 1))
+	next := replacement(t)
+	next.OrderedReclass = true
+	if _, err := engine.Reload(next, 1); err != nil {
+		t.Fatal(err)
+	}
+	fresh := add(t, engine, packet("mixed", 14, 2))
+	if fresh.Match.Class.Name != "voice" || fresh.Match.Generation != 2 {
+		t.Fatalf("post-switch class: %+v", fresh.Match)
+	}
+	snapshot := engine.Snapshot()
+	if len(snapshot.Handoffs) != 1 || snapshot.Handoffs[0].Flow != "mixed" {
+		t.Fatalf("missing handoff state: %+v", snapshot.Handoffs)
+	}
+	var held int
+	for _, queue := range snapshot.Queues {
+		held += queue.HeldPackets
+	}
+	if held != 1 {
+		t.Fatalf("expected the new-class packet to be held, got %d", held)
+	}
+	// Drain everything. The unrelated flow and the legacy packet dispatch now;
+	// the held packet only becomes dispatchable after the legacy stock leaves.
+	for range 3 {
+		step(t, engine, control.Sent)
+	}
+	step(t, engine, control.Idle)
+	history := engine.History(0, 100)
+	var order []string
+	for _, event := range history.Events {
+		if event.Kind == control.EventSend {
+			order = append(order, fmt.Sprintf("%s/gen%d/%s", event.Packet.Flow, event.Generation, event.Packet.Class))
+		}
+	}
+	want := []string{"mixed/gen1/bulk", "voice-9/gen1/voice", "mixed/gen2/voice"}
+	if len(order) != len(want) {
+		t.Fatalf("send order: %v", order)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("send order %v, want %v", order, want)
+		}
+	}
+	final := engine.Snapshot()
+	if err := final.Audit(); err != nil || final.Backlog.Packets != 0 || len(final.Handoffs) != 0 {
+		t.Fatalf("final state: %+v %v", final, err)
+	}
+}
+
+func TestOrderedReclassReleasesOnTerminalDrop(t *testing.T) {
+	start := time.Unix(1, 0)
+	clock := pacer.NewManualClock(start)
+	rejector := link.SendFunc(func(_ context.Context, packet classify.PacketEnvelope) link.LinkFeedback {
+		return link.LinkFeedback{Status: link.Rejected, Reason: "closed", At: start}
+	})
+	initial := baseline(t)
+	initial.OrderedReclass = true
+	initial.Scheduler.RetryLimit = 0
+	engine, err := control.NewEngine(initial, clock, rejector, control.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	add(t, engine, packet("mixed", 14, 1))
+	next := replacement(t)
+	next.OrderedReclass = true
+	next.Scheduler.RetryLimit = 0
+	if _, err := engine.Reload(next, 1); err != nil {
+		t.Fatal(err)
+	}
+	add(t, engine, packet("mixed", 14, 2))
+	if snapshot := engine.Snapshot(); len(snapshot.Handoffs) != 1 {
+		t.Fatalf("expected a pending handoff: %+v", snapshot.Handoffs)
+	}
+	step(t, engine, control.Dropped)
+	if snapshot := engine.Snapshot(); len(snapshot.Handoffs) != 0 || snapshot.Backlog.Packets != 1 {
+		t.Fatalf("legacy drop did not release the held packet: %+v", snapshot)
+	}
+	step(t, engine, control.Dropped)
+	final := engine.Snapshot()
+	if err := final.Audit(); err != nil || final.Backlog.Packets != 0 {
+		t.Fatalf("final: %+v %v", final, err)
+	}
+}
+
+func TestImmediateReclassWhenOrderingDisabled(t *testing.T) {
+	start := time.Unix(1, 0)
+	clock := pacer.NewManualClock(start)
+	engine, err := control.NewEngine(baseline(t), clock, link.SendFunc(acceptInMemory), control.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	add(t, engine, packet("mixed", 14, 1))
+	if _, err := engine.Reload(replacement(t), 1); err != nil {
+		t.Fatal(err)
+	}
+	add(t, engine, packet("mixed", 14, 2))
+	if snapshot := engine.Snapshot(); len(snapshot.Handoffs) != 0 {
+		t.Fatalf("ordering disabled but handoff appeared: %+v", snapshot.Handoffs)
+	}
+	for range 2 {
+		step(t, engine, control.Sent)
+	}
+	var order []string
+	for _, event := range engine.History(0, 100).Events {
+		if event.Kind == control.EventSend {
+			order = append(order, fmt.Sprintf("%s/gen%d/%s", event.Packet.Flow, event.Generation, event.Packet.Class))
+		}
+	}
+	if len(order) != 2 || order[0] != "mixed/gen1/bulk" || order[1] != "mixed/gen2/voice" {
+		t.Fatalf("immediate reclass order: %v", order)
+	}
+}
+
+func TestOrderedReclassWaitsForLegacyRetryHead(t *testing.T) {
+	start := time.Unix(1, 0)
+	clock := pacer.NewManualClock(start)
+	var calls int
+	flaky := link.SendFunc(func(_ context.Context, packet classify.PacketEnvelope) link.LinkFeedback {
+		calls++
+		if calls == 1 {
+			return link.LinkFeedback{Status: link.Retryable, Reason: "busy", At: start}
+		}
+		return link.LinkFeedback{Status: link.Accepted, Bytes: packet.Size()}
+	})
+	initial := baseline(t)
+	initial.OrderedReclass = true
+	engine, err := control.NewEngine(initial, clock, flaky, control.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	add(t, engine, packet("mixed", 14, 1))
+	next := replacement(t)
+	next.OrderedReclass = true
+	if _, err := engine.Reload(next, 1); err != nil {
+		t.Fatal(err)
+	}
+	add(t, engine, packet("mixed", 14, 2))
+	step(t, engine, control.Retried)
+	if snapshot := engine.Snapshot(); len(snapshot.Handoffs) != 1 || snapshot.Backlog.Packets != 2 {
+		t.Fatalf("retry head should keep the handoff open: %+v", snapshot)
+	}
+	if _, err := clock.Advance(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	step(t, engine, control.Sent) // legacy retry succeeds and releases the handoff
+	step(t, engine, control.Sent) // the held packet now dispatches under its new class
+	var order []string
+	for _, event := range engine.History(0, 100).Events {
+		if event.Kind == control.EventSend {
+			order = append(order, fmt.Sprintf("%s/gen%d/%s", event.Packet.Flow, event.Generation, event.Packet.Class))
+		}
+	}
+	if len(order) != 2 || order[0] != "mixed/gen1/bulk" || order[1] != "mixed/gen2/voice" {
+		t.Fatalf("retry handoff order: %v", order)
+	}
+	if final := engine.Snapshot(); len(final.Handoffs) != 0 {
+		t.Fatalf("handoff survived: %+v", final.Handoffs)
+	}
+}
+
+func TestOrderingTurnedOnByReloadUsesLiveBacklog(t *testing.T) {
+	start := time.Unix(1, 0)
+	clock := pacer.NewManualClock(start)
+	engine, err := control.NewEngine(baseline(t), clock, link.SendFunc(acceptInMemory), control.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	add(t, engine, packet("mixed", 14, 1))
+	next := replacement(t)
+	next.OrderedReclass = true
+	if _, err := engine.Reload(next, 1); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot := engine.Snapshot(); len(snapshot.Handoffs) != 1 || !snapshot.Handoffs[0].Blocked {
+		t.Fatalf("enabling the option did not seed a handoff from live backlog: %+v", snapshot.Handoffs)
+	}
+	add(t, engine, packet("mixed", 14, 2))
+	if snapshot := engine.Snapshot(); snapshot.Queues[0].Class == "bulk" && snapshot.Queues[0].HeldPackets != 0 {
+		t.Fatalf("legacy packet wrongly held: %+v", snapshot.Queues[0])
+	}
+	var held int
+	for _, queue := range engine.Snapshot().Queues {
+		held += queue.HeldPackets
+	}
+	if held != 1 {
+		t.Fatalf("new packet should be held, got %d", held)
+	}
+}
+
+func TestDisablingOrderingReleasesHeldPackets(t *testing.T) {
+	start := time.Unix(1, 0)
+	clock := pacer.NewManualClock(start)
+	initial := baseline(t)
+	initial.OrderedReclass = true
+	engine, err := control.NewEngine(initial, clock, link.SendFunc(acceptInMemory), control.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	add(t, engine, packet("mixed", 14, 1))
+	next := replacement(t)
+	next.OrderedReclass = true
+	if _, err := engine.Reload(next, 1); err != nil {
+		t.Fatal(err)
+	}
+	add(t, engine, packet("mixed", 14, 2))
+	if len(engine.Snapshot().Handoffs) != 1 {
+		t.Fatal("expected a pending handoff")
+	}
+	reverted := replacement(t)
+	reverted.OrderedReclass = false
+	if _, err := engine.Reload(reverted, 2); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := engine.Snapshot()
+	if len(snapshot.Handoffs) != 0 {
+		t.Fatalf("handoff survived disabling: %+v", snapshot.Handoffs)
+	}
+	for range 2 {
+		step(t, engine, control.Sent)
+	}
+	var order []string
+	for _, event := range engine.History(0, 100).Events {
+		if event.Kind == control.EventSend {
+			order = append(order, fmt.Sprintf("%s/gen%d/%s", event.Packet.Flow, event.Generation, event.Packet.Class))
+		}
+	}
+	if len(order) != 2 {
+		t.Fatalf("disabling stranded traffic: %v", order)
 	}
 }

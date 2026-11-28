@@ -37,7 +37,7 @@ Port zero selects an ephemeral listener port. Both commands support `-ready-file
 | `link` | `UDPReader.Read`, `UDPWriter.Send`, `Capture` |
 | `control` | `OpenService`, `Engine.Admit`, `Run`, `Step`, `Reload`, `Snapshot` |
 
-Ingress validates the wire header before classification. Rules match in file order and may test a flow prefix, a mark, or both. The first matching rule wins, with the default class used when no rule matches. Each queued packet holds its admission generation, class, group, priority, and queue ID.
+Ingress validates the wire header before classification. Rules match in file order and may test a flow prefix, a mark, or both. The first matching rule wins, with the default class used when no rule matches. Each queued packet holds its admission generation, class, group, priority, and queue ID; outcome events also keep the class that was effective when the packet left the queue.
 
 The queue enforces packet and byte limits at both class and root scope. Drop-tail rejects the arrival. Drop-head evaluates the entire eviction first and can evict only from the arriving class. Bounded backpressure waits in the service ingress loop. Waiting admissions classify again if a configuration changes before they join a queue. UDP producers can independently lose traffic upstream of Fairlink, for example if the OS receive buffer fills during the wait.
 
@@ -55,7 +55,7 @@ Use the numeric HTTP address printed by the service. Mutations require `X-Fairli
 | --- | --- |
 | `GET /healthz` | Whether admission is open |
 | `GET /v1/status` | Generation, depths, per-class counters and byte shares, bucket balances, and round counters |
-| `GET /v1/events?after=0&limit=100` | Bounded event history in cursor order |
+| `GET /v1/events?after=0&limit=100` | Bounded event history in cursor order, including handoff transitions |
 | `GET /v1/config` | Active v1 rules, limits and rates |
 | `GET /v1/classify?flow=voice-1&mark=10` | Rule trace and classification generation for this input |
 | `PUT /v1/config` | Validate and activate a complete v1 configuration |
@@ -71,6 +71,8 @@ curl -fsS -X POST -H 'X-Fairlink-Control: 1' http://127.0.0.1:31322/v1/resume
 ```
 
 Reload is atomic. Existing packets remain in their original class and carry their original rule generation. Rates and scheduler settings apply at the switch, subject to existing balances. New buckets begin empty on reload, and retained buckets keep credit subject to the new capacity. Removing a class with queued data, changing its group or priority, and setting limits below existing depth all fail with a conflict. New traffic may join a different class after a rule change, so both classes can have packets from the same flow and per-flow order can cross the class boundary. FIFO is scoped to each class queue.
+
+`ordered_reclass` opts into ordered class changes. When a reload routes a flow to a different class while the old class still holds that flow's queued packets or retry head, the flow's newer packets are admitted and queued under the new class but stay out of scheduling until the old stock reaches a terminal outcome (send or terminal drop). Other flows keep dispatching. Each switch appears as a `handoff` event, `/v1/status` reports pending handoffs and per-class held counts, and every packet event keeps both its admission generation and its effective class. A packet still takes exactly one terminal outcome. With the option off, which is the default, a class change takes effect immediately as described above.
 
 Snapshot receive and loss counters describe datagrams handled by Fairlink. Malformed inputs have separate counters, with byte counts capped at the receive buffer for oversized inputs. Probe forward gaps count jumps observed at arrival. Duplicate detection is exact within its 128-sequence window. Per-class lifetime byte share uses all sent bytes as its denominator, including bytes from classes subsequently removed. Reload preserves the global counters and moves removed class counters to a retired aggregate.
 

@@ -22,6 +22,9 @@ func (s Snapshot) Audit() error {
 			problems = errors.Join(problems, fmt.Errorf("invalid queue depth for %q", queue.Class))
 			continue
 		}
+		if queue.HeldPackets < 0 || queue.HeldPackets > queue.Packets {
+			problems = errors.Join(problems, fmt.Errorf("invalid held count for queue %q", queue.Class))
+		}
 		if _, exists := depths[queue.Class]; exists {
 			problems = errors.Join(problems, fmt.Errorf("duplicate queue %q", queue.Class))
 			continue

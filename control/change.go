@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+
+	"fairlink/classify"
 )
 
 var (
@@ -51,6 +53,7 @@ func (e *Engine) Reload(config Config, expected uint64) (uint64, error) {
 	if err := e.queues.Reconfigure(config.GlobalQueue, next.policies); err != nil {
 		return e.generation, err
 	}
+	e.queues.SetOrdered(config.OrderedReclass)
 	for name, traffic := range e.classMetrics {
 		if _, stays := next.byName[name]; !stays {
 			e.retired.merge(*traffic)
@@ -62,9 +65,15 @@ func (e *Engine) Reload(config Config, expected uint64) (uint64, error) {
 			e.classMetrics[name] = &Traffic{}
 		}
 	}
+	handoffs := e.queues.EstablishOrder(func(packet classify.PacketEnvelope) string {
+		return next.table.Lookup(packet).Class.Name
+	}, e.generation+1)
 	e.current, e.ledger, e.scheduler = next, budget, schedule
 	e.generation++
 	e.events.append(Event{At: now, Kind: EventReload, Generation: e.generation})
+	for _, handoff := range handoffs {
+		e.events.append(Event{At: now, Kind: EventHandoff, Generation: e.generation, Handoff: &handoff})
+	}
 	e.notifyAdmissions()
 	e.notifyScheduler()
 	return e.generation, nil

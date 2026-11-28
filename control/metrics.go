@@ -110,6 +110,7 @@ type Snapshot struct {
 	Waiting       int                       `json:"waiting_admissions"`
 	Backlog       queues.Depth              `json:"backlog"`
 	Queues        []queues.ClassDepth       `json:"queues"`
+	Handoffs      []queues.Handoff          `json:"handoffs,omitempty"`
 	Classes       []ClassMetrics            `json:"classes"`
 	Ledger        []pacer.Balance           `json:"ledger"`
 	Scheduler     scheduler.State           `json:"scheduler"`
@@ -128,6 +129,9 @@ const (
 	EventPause    EventKind = "pause"
 	EventResume   EventKind = "resume"
 	EventReload   EventKind = "reload"
+	// EventHandoff opens an ordered class change for one flow. Dispatch of
+	// that flow's new packets waits until its older class stock drains.
+	EventHandoff EventKind = "handoff"
 )
 
 type Event struct {
@@ -137,6 +141,7 @@ type Event struct {
 	Generation uint64             `json:"generation"`
 	Packet     *PacketEvent       `json:"packet,omitempty"`
 	Reason     string             `json:"reason,omitempty"`
+	Handoff    *queues.Handoff    `json:"handoff,omitempty"`
 	Feedback   *link.LinkFeedback `json:"feedback,omitempty"`
 }
 
@@ -210,6 +215,10 @@ func (h *history) page(after uint64, limit int) HistoryPage {
 			feedback := *current.Feedback
 			current.Feedback = &feedback
 		}
+		if current.Handoff != nil {
+			handoff := *current.Handoff
+			current.Handoff = &handoff
+		}
 		result.Events = append(result.Events, current)
 		result.Cursor++
 	}
@@ -244,7 +253,7 @@ func (e *Engine) Snapshot() Snapshot {
 	return Snapshot{
 		At: now, Generation: e.generation, Paused: e.ledger.Paused(), AdmissionOpen: e.admissionOpen,
 		Totals: e.totals.clone(), Retired: e.retired.clone(), Malformed: e.malformed, Waiting: e.waiting,
-		Backlog: e.queues.Depth(), Queues: e.queues.Snapshot(now), Classes: classes,
+		Backlog: e.queues.Depth(), Queues: e.queues.Snapshot(now), Handoffs: e.queues.Handoffs(), Classes: classes,
 		Ledger: e.ledger.Snapshot(now), Scheduler: e.scheduler.Snapshot(), Rounds: e.roundTotals,
 		LastRound: lastRound, EventCursor: e.events.next,
 	}

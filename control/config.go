@@ -39,6 +39,10 @@ type Config struct {
 	Rules           []classify.Rule   `json:"rules"`
 	Scheduler       scheduler.Options `json:"scheduler"`
 	AdmissionWaitMS int               `json:"admission_wait_ms"`
+	// OrderedReclass makes a flow wait for its own older, differently
+	// classified backlog before its new packets dispatch. Other flows keep
+	// scheduling while that handoff is pending.
+	OrderedReclass bool `json:"ordered_reclass,omitempty"`
 }
 
 type compiledConfig struct {

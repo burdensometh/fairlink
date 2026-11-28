@@ -75,6 +75,7 @@ func NewEngine(config Config, clock pacer.Clock, sender link.Sender, hooks Hooks
 	if err != nil {
 		return nil, err
 	}
+	queue.SetOrdered(config.OrderedReclass)
 	ledger, err := pacer.New(current.topology, clock.Now())
 	if err != nil {
 		return nil, err

@@ -102,18 +102,18 @@ func (s *Scheduler) scan(lane *lane, queue QueueView, rate RateView, round *Sche
 			if !exists {
 				round.Empty++
 				state.idle()
-				lane.clearGroupOwner(group, name)
+				s.clearGroupOwner(group, name)
 				lane.advance()
 				continue
 			}
 			if slot.RetryAt.After(round.At) {
 				round.RetryBlocked++
 				round.waitUntil(slot.RetryAt)
-				lane.clearGroupOwner(group, name)
+				s.clearGroupOwner(group, name)
 				lane.advance()
 				continue
 			}
-			if lane.groupDeferred(queue, group, name, round.At) {
+			if s.groupDeferred(queue, group, name, round.At) {
 				round.GroupDeferred++
 				lane.advance()
 				continue
@@ -125,7 +125,7 @@ func (s *Scheduler) scan(lane *lane, queue QueueView, rate RateView, round *Sche
 				return scanResult{}, fmt.Errorf("queue %s packet %d: %w", name, slot.ID, err)
 			}
 			if ready.Class.After(round.At) {
-				lane.clearGroupOwner(group, name)
+				s.clearGroupOwner(group, name)
 				round.PacingBlocked++
 				round.waitUntil(ready.At())
 				lane.advance()
@@ -140,13 +140,13 @@ func (s *Scheduler) scan(lane *lane, queue QueueView, rate RateView, round *Sche
 				state.credited = false
 				moreCredit = true
 				round.DeficitBlocked++
-				lane.clearGroupOwner(group, name)
+				s.clearGroupOwner(group, name)
 				lane.advance()
 				continue
 			}
 
 			if ready.Group.After(round.At) {
-				lane.groups[group] = name
+				s.groups[group] = name
 				round.PacingBlocked++
 				round.waitUntil(ready.At())
 				lane.advance()
@@ -160,7 +160,7 @@ func (s *Scheduler) scan(lane *lane, queue QueueView, rate RateView, round *Sche
 				round.waitUntil(ready.Root)
 				return scanResult{rootHeldBytes: size}, nil
 			}
-			lane.clearGroupOwner(group, name)
+			s.clearGroupOwner(group, name)
 			return scanResult{selected: &Selection{Slot: slot, pick: state, lane: lane, round: round.Number}}, nil
 		}
 		if !moreCredit {
@@ -170,22 +170,28 @@ func (s *Scheduler) scan(lane *lane, queue QueueView, rate RateView, round *Sche
 	return scanResult{}, nil
 }
 
-func (l *lane) groupDeferred(queue QueueView, group, name string, now time.Time) bool {
-	owner, held := l.groups[group]
+// groupDeferred reports whether name must wait because another class —
+// in either lane — already holds the shared group bucket while it
+// accumulates enough for the owner's head. A hold is ignored once the
+// owner's queue empties or its head is waiting for a retry, so unrelated
+// traffic keeps its progress; the owner's own scan clears the hold when
+// its class quota or deficit is not ready.
+func (s *Scheduler) groupDeferred(queue QueueView, group, name string, now time.Time) bool {
+	owner, held := s.groups[group]
 	if !held || owner == name {
 		return false
 	}
 	head, exists := queue.Peek(owner)
 	if !exists || head.RetryAt.After(now) {
-		delete(l.groups, group)
+		delete(s.groups, group)
 		return false
 	}
 	return true
 }
 
-func (l *lane) clearGroupOwner(group, owner string) {
-	if l.groups[group] == owner {
-		delete(l.groups, group)
+func (s *Scheduler) clearGroupOwner(group, owner string) {
+	if s.groups[group] == owner {
+		delete(s.groups, group)
 	}
 }
 

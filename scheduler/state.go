@@ -10,7 +10,6 @@ import (
 type lane struct {
 	names  []string
 	cursor int
-	groups map[string]string
 }
 
 func (l *lane) chooseStart(old lane) {
@@ -47,6 +46,10 @@ type Scheduler struct {
 	classes      map[string]*classState
 	regular      lane
 	control      lane
+	// groups records which class currently waits on each shared group
+	// bucket. The table spans both lanes so a waiting head cannot have
+	// its accumulating group quota drained by the other lane.
+	groups       map[string]string
 	controlBytes int
 	options      Options
 	rounds       uint64
@@ -67,8 +70,7 @@ func configure(old *Scheduler, classes []Class, options Options) (*Scheduler, er
 	s := &Scheduler{
 		classes: make(map[string]*classState, len(classes)),
 		options: options,
-		regular: lane{groups: make(map[string]string)},
-		control: lane{groups: make(map[string]string)},
+		groups:  make(map[string]string),
 	}
 	for _, class := range classes {
 		if err := class.FlowClass.Validate(); err != nil {
@@ -128,12 +130,9 @@ type HeldGroup struct {
 }
 
 func (s *Scheduler) heldGroups() []HeldGroup {
-	held := make([]HeldGroup, 0, len(s.regular.groups)+len(s.control.groups))
-	for group, class := range s.regular.groups {
-		held = append(held, HeldGroup{Group: group, Class: class, Priority: classify.Regular})
-	}
-	for group, class := range s.control.groups {
-		held = append(held, HeldGroup{Group: group, Class: class, Priority: classify.Control})
+	held := make([]HeldGroup, 0, len(s.groups))
+	for group, class := range s.groups {
+		held = append(held, HeldGroup{Group: group, Class: class, Priority: s.classes[class].spec.FlowClass.Priority})
 	}
 	sort.Slice(held, func(i, j int) bool {
 		if held[i].Group == held[j].Group {

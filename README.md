@@ -89,8 +89,8 @@ bin/fairlink preview -config configs/v1-slower.json -previous configs/v1.json \
 bin/fairlink verify -history var/demo/live/history.json -probe var/demo/live/probe.json
 ```
 
-The deterministic replay supports `admit`, `advance`, `pump`, `drain`, `pause`, `resume`, and `reload`. `pump` dispatches at the current instant until held or paced. `drain` advances to future scheduler wake times within a work and virtual-time limit. The replay's model timestamps follow the manual clock. The separate receiver timestamps remain wall time.
+The deterministic replay supports `admit`, `advance`, `pump`, `drain`, `pause`, `resume`, and `reload`. `pump` dispatches at the current instant until held or paced. `drain` advances to future scheduler wake times within a work and virtual-time limit. The replay validates and indexes the whole wire fixture before anything is sent, then re-reads only the records the scenario selects, so peak memory follows the selected window rather than the full fixture payload. The replay's model timestamps follow the manual clock. The separate receiver timestamps remain wall time.
 
 ## Fault and benchmark boundaries
 
-`Engine` accepts a replaceable clock and sender and exposes synchronous boundaries before taking a selected head, after reserving its rate debit, after observing sender feedback, and before committing a validated reload. Callbacks run under the engine lock. User-facing commands use the real UDP adapter. The benchmark suite exercises 16, 64, and 256 loaded classes, short frame encoding and decoding, and a 256-class empty scan.
+`Engine` accepts a replaceable clock and sender and exposes synchronous boundaries before taking a selected head, after reserving its rate debit, after observing sender feedback, and before committing a validated reload. Callbacks run under the engine lock. User-facing commands use the real UDP adapter. The benchmark suite exercises 16, 64, and 256 loaded classes, short frame encoding and decoding, a 256-class empty scan, and replay windows of 16, 256, and 4096 records drawn from a 100,000-frame fixture.

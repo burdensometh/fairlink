@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -15,22 +16,81 @@ import (
 const (
 	MaxFixtureFrames = 100_000
 	maxRecordLine    = 2*classify.MaxPacketBytes + 64
+	fixtureHeader    = "fairlink-frames-v1"
 )
+
+// fixtureLines iterates the raw lines of a wire fixture the same way a
+// bufio.Scanner does — splitting on newlines, dropping a trailing carriage
+// return and capping line length — while tracking the byte offset where each
+// raw line starts, so records can be re-read later.
+type fixtureLines struct {
+	reader  *bufio.Reader
+	offset  int64 // start offset of the next line
+	pending error // read error to deliver after a final unterminated line
+}
+
+func newFixtureLines(reader io.Reader) *fixtureLines {
+	return &fixtureLines{reader: bufio.NewReaderSize(reader, maxRecordLine+1)}
+}
+
+// next returns the next line without its newline and the byte offset where
+// the raw line starts. Errors match bufio.Scanner: bufio.ErrTooLong when a
+// line exceeds maxRecordLine, otherwise the underlying read error.
+func (l *fixtureLines) next() ([]byte, int64, error) {
+	if l.pending != nil {
+		err := l.pending
+		l.pending = nil
+		return nil, 0, err
+	}
+	offset := l.offset
+	raw, err := l.reader.ReadSlice('\n')
+	switch {
+	case errors.Is(err, bufio.ErrBufferFull):
+		// The buffer holds maxRecordLine+1 bytes, so a line that does not fit
+		// it is always over the record limit.
+		return nil, 0, bufio.ErrTooLong
+	case err != nil && !errors.Is(err, io.EOF):
+		if len(raw) == 0 {
+			return nil, 0, err
+		}
+		// A scanner delivers the final partial line before the read error.
+		l.pending = err
+	case errors.Is(err, io.EOF) && len(raw) == 0:
+		return nil, 0, io.EOF
+	}
+	l.offset += int64(len(raw))
+	line := raw
+	if n := len(line); n > 0 && line[n-1] == '\n' {
+		line = line[:n-1]
+	}
+	if len(line) > maxRecordLine {
+		return nil, 0, bufio.ErrTooLong
+	}
+	if n := len(line); n > 0 && line[n-1] == '\r' {
+		line = line[:n-1]
+	}
+	return line, offset, nil
+}
 
 // ReadFixture reads a Fairlink wire fixture. Each data line represents one
 // complete v1 UDP datagram including its original Fairlink header.
 func ReadFixture(reader io.Reader) ([]classify.PacketEnvelope, error) {
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, maxRecordLine+1), maxRecordLine+1)
-	const header = "fairlink-frames-v1"
+	lines := newFixtureLines(reader)
 	var packets []classify.PacketEnvelope
 	line := 0
-	for scanner.Scan() {
+	for {
+		token, _, err := lines.next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("fixture line %d: %w", line+1, err)
+		}
 		line++
-		text := strings.TrimSpace(scanner.Text())
+		text := strings.TrimSpace(string(token))
 		if line == 1 {
-			if text != header {
-				return nil, fmt.Errorf("fixture header must be %s", header)
+			if text != fixtureHeader {
+				return nil, fmt.Errorf("fixture header must be %s", fixtureHeader)
 			}
 			continue
 		}
@@ -50,9 +110,6 @@ func ReadFixture(reader io.Reader) ([]classify.PacketEnvelope, error) {
 		}
 		packets = append(packets, packet)
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("fixture line %d: %w", line+1, err)
-	}
 	if line == 0 {
 		return nil, fmt.Errorf("empty wire fixture")
 	}
@@ -68,7 +125,7 @@ type FixtureWriter struct {
 
 func NewFixtureWriter(writer io.Writer) *FixtureWriter {
 	output := &FixtureWriter{writer: bufio.NewWriter(writer)}
-	_, output.err = output.writer.WriteString("fairlink-frames-v1\n")
+	_, output.err = output.writer.WriteString(fixtureHeader + "\n")
 	return output
 }
 

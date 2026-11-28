@@ -137,7 +137,16 @@ type ReplayReport struct {
 	History HistoryPage    `json:"history"`
 }
 
-func (s Scenario) CheckInputs(packets []classify.PacketEnvelope, replacements map[string]Config) error {
+// FrameSource yields replay input frames by their zero-based fixture index.
+// Frames can be requested in any order and more than once, so a source may
+// re-read records from backing storage instead of retaining every payload.
+// Each returned packet is owned by the caller.
+type FrameSource interface {
+	Len() int
+	At(index int) (classify.PacketEnvelope, error)
+}
+
+func (s Scenario) CheckInputs(frames FrameSource, replacements map[string]Config) error {
 	if err := s.validate(); err != nil {
 		return err
 	}
@@ -145,14 +154,18 @@ func (s Scenario) CheckInputs(packets []classify.PacketEnvelope, replacements ma
 	for i, action := range s.Actions {
 		switch action.Kind {
 		case ActionAdmit:
-			if action.First > len(packets) || action.Count > len(packets)-action.First {
+			if action.First > frames.Len() || action.Count > frames.Len()-action.First {
 				return fmt.Errorf("action %d: admit range is outside the fixture", i+1)
 			}
 			if action.Count > MaxReplayWork-work {
 				return fmt.Errorf("action %d: replay exceeds the total work budget", i+1)
 			}
 			work += action.Count
-			for _, packet := range packets[action.First : action.First+action.Count] {
+			for index := action.First; index < action.First+action.Count; index++ {
+				packet, err := frames.At(index)
+				if err != nil {
+					return fmt.Errorf("action %d: %w", i+1, err)
+				}
 				if err := packet.Validate(); err != nil {
 					return fmt.Errorf("action %d: %w", i+1, err)
 				}
@@ -175,11 +188,13 @@ func (s Scenario) CheckInputs(packets []classify.PacketEnvelope, replacements ma
 	return nil
 }
 
-func Replay(ctx context.Context, engine *Engine, clock *pacer.ManualClock, scenario Scenario, packets []classify.PacketEnvelope, replacements map[string]Config) (ReplayReport, error) {
+// Replay drives the engine through the scenario, pulling admitted frames
+// from the source only when an action needs them.
+func Replay(ctx context.Context, engine *Engine, clock *pacer.ManualClock, scenario Scenario, frames FrameSource, replacements map[string]Config) (ReplayReport, error) {
 	if engine == nil || clock == nil || engine.clock != clock || !clock.Now().Equal(scenario.Start) {
 		return ReplayReport{}, fmt.Errorf("engine must use a manual clock initialized at scenario start")
 	}
-	if err := scenario.CheckInputs(packets, replacements); err != nil {
+	if err := scenario.CheckInputs(frames, replacements); err != nil {
 		return ReplayReport{}, err
 	}
 	report := ReplayReport{Actions: make([]ActionResult, 0, len(scenario.Actions))}
@@ -190,7 +205,7 @@ func Replay(ctx context.Context, engine *Engine, clock *pacer.ManualClock, scena
 			break
 		}
 		result := ActionResult{Index: i + 1, Kind: action.Kind}
-		err := replayAction(ctx, engine, clock, action, packets, replacements, &result)
+		err := replayAction(ctx, engine, clock, action, frames, replacements, &result)
 		result.At = clock.Now()
 		engine.mu.Lock()
 		result.Generation, result.Backlog = engine.generation, engine.queues.Depth()
@@ -206,11 +221,15 @@ func Replay(ctx context.Context, engine *Engine, clock *pacer.ManualClock, scena
 	return report, runErr
 }
 
-func replayAction(ctx context.Context, engine *Engine, clock *pacer.ManualClock, action Action, packets []classify.PacketEnvelope, replacements map[string]Config, result *ActionResult) error {
+func replayAction(ctx context.Context, engine *Engine, clock *pacer.ManualClock, action Action, frames FrameSource, replacements map[string]Config, result *ActionResult) error {
 	switch action.Kind {
 	case ActionAdmit:
-		for _, packet := range packets[action.First : action.First+action.Count] {
+		for index := action.First; index < action.First+action.Count; index++ {
 			if err := ctx.Err(); err != nil {
+				return err
+			}
+			packet, err := frames.At(index)
+			if err != nil {
 				return err
 			}
 			admission, err := engine.Admit(packet)

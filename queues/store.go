@@ -33,17 +33,37 @@ type classQueue struct {
 	bytes  int
 }
 
+// ActivityChange records one queue transitioning between empty and non-empty.
+type ActivityChange struct {
+	Class  string
+	Active bool
+}
+
 // Store is owned by the engine's serialization lock.
 type Store struct {
 	classes map[string]*classQueue
-	global  Limits
-	nextID  uint64
-	packets int
-	bytes   int
+	// active lists the classes whose queue is currently non-empty. The slice
+	// makes enumeration proportional to occupancy instead of configuration
+	// size; activeIndex gives O(1) membership for the swap-remove. changes is
+	// the log of transitions since the scheduler last consumed them, so a
+	// reader can update its own index incrementally instead of rescanning.
+	active      []string
+	activeIndex map[string]int
+	changes     []ActivityChange
+	reset       bool
+	global      Limits
+	nextID      uint64
+	packets     int
+	bytes       int
 }
 
 func New(global Limits, policies map[string]Policy) (*Store, error) {
-	store := &Store{classes: make(map[string]*classQueue)}
+	store := &Store{
+		classes:     make(map[string]*classQueue),
+		activeIndex: make(map[string]int),
+		active:      make([]string, 0, len(policies)),
+		changes:     make([]ActivityChange, 0, len(policies)),
+	}
 	if err := store.Reconfigure(global, policies); err != nil {
 		return nil, err
 	}
@@ -96,6 +116,9 @@ func (s *Store) Enqueue(p classify.PacketEnvelope, match classify.Match, now tim
 	slot := QueueSlot{ID: s.nextID, Packet: p.Clone(), Match: match, QueuedAt: now}
 	queue.ring.push(slot)
 	queue.bytes += size
+	if queue.ring.count == 1 {
+		s.markActive(match.Class.Name)
+	}
 	s.packets++
 	s.bytes += size
 	verdict.ID = slot.ID
@@ -152,7 +175,46 @@ func (s *Store) removeFront(queue *classQueue) QueueSlot {
 	queue.bytes -= size
 	s.packets--
 	s.bytes -= size
+	if queue.ring.count == 0 {
+		s.markIdle(slot.Match.Class.Name)
+	}
 	return slot
+}
+
+func (s *Store) markActive(name string) {
+	if _, found := s.activeIndex[name]; found {
+		return
+	}
+	s.activeIndex[name] = len(s.active)
+	s.active = append(s.active, name)
+	s.record(name, true)
+}
+
+func (s *Store) markIdle(name string) {
+	i, found := s.activeIndex[name]
+	if !found {
+		return
+	}
+	last := len(s.active) - 1
+	s.active[i] = s.active[last]
+	s.activeIndex[s.active[i]] = i
+	s.active = s.active[:last]
+	delete(s.activeIndex, name)
+	s.record(name, false)
+}
+
+// record appends a transition unless the log has grown past what an
+// incremental reader should replay; then it falls back to a full reset so the
+// next reader rebuilds from the active set.
+func (s *Store) record(name string, active bool) {
+	if s.reset {
+		return
+	}
+	s.changes = append(s.changes, ActivityChange{Class: name, Active: active})
+	if len(s.changes) > 4*len(s.classes)+64 {
+		s.changes = s.changes[:0]
+		s.reset = true
+	}
 }
 
 func (s *Store) Pending(name string) bool {
@@ -203,6 +265,7 @@ func (s *Store) Reconfigure(global Limits, policies map[string]Policy) error {
 	for name := range s.classes {
 		if _, found := policies[name]; !found {
 			delete(s.classes, name)
+			s.markIdle(name)
 		}
 	}
 	for name, policy := range policies {
@@ -215,6 +278,24 @@ func (s *Store) Reconfigure(global Limits, policies map[string]Policy) error {
 	}
 	s.global = global
 	return nil
+}
+
+// Activity returns the transitions recorded since the previous call, and
+// resets the log. When reset is true the caller must rebuild its state from
+// ActiveInto instead of applying the (possibly empty) delta. The returned
+// slice is owned by the store and is only valid until the next transition.
+func (s *Store) Activity() (changes []ActivityChange, reset bool) {
+	changes, reset = s.changes, s.reset
+	s.changes = s.changes[:0]
+	s.reset = false
+	return changes, reset
+}
+
+// ActiveInto appends the names of every non-empty queue to dst and returns the
+// extended slice. Callers reuse the backing array to avoid per-round
+// allocation; the order is unspecified and may change between calls.
+func (s *Store) ActiveInto(dst []string) []string {
+	return append(dst, s.active...)
 }
 
 type Depth struct {

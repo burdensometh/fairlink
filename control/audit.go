@@ -76,7 +76,7 @@ func auditTraffic(traffic Traffic, depth queues.Depth) error {
 	err := addVolume(&processed, Volume{Packets: uint64(depth.Packets), Bytes: uint64(depth.Bytes)})
 	for reason, volume := range traffic.Dropped {
 		switch reason {
-		case queues.EvictedHead, queues.TransportRejected:
+		case queues.EvictedHead, queues.ResidencyExpired, queues.TransportRejected:
 			err = errors.Join(err, addVolume(&processed, volume))
 		case queues.ClassLimit, queues.GlobalLimit, queues.PacketTooLarge, queues.WouldBlockClass,
 			queues.WouldBlockGlobal, queues.BackpressureExpired:

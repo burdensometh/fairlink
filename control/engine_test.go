@@ -289,6 +289,222 @@ func TestHTTPGenerationAndControls(t *testing.T) {
 	}
 }
 
+func TestPausedDeadlineExpiresWithoutSpendingSendQuota(t *testing.T) {
+	initial := baseline(t)
+	for i := range initial.Classes {
+		if initial.Classes[i].Name == "voice" {
+			initial.Classes[i].Queue.MaxResidencyMS = 1000
+		}
+	}
+	start := time.Unix(1, 0)
+	clock := pacer.NewManualClock(start)
+	engine, err := control.NewEngine(initial, clock, link.SendFunc(acceptInMemory), control.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := add(t, engine, packet("voice", 14, 1))
+	if err := engine.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	step(t, engine, control.Held)
+	if _, err := clock.Advance(500 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	fresh := add(t, engine, packet("voice", 14, 2))
+	if _, err := clock.Advance(600 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Resume(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The first processable instant retires only the overdue packet as its own
+	// outcome, without a send.
+	step(t, engine, control.Dropped)
+	history := engine.History(0, 100)
+	last := history.Events[history.Latest-1]
+	if last.Kind != control.EventDrop || last.Reason != string(queues.ResidencyExpired) ||
+		last.Packet == nil || last.Packet.QueueID != old.QueueID {
+		t.Fatalf("overdue packet did not end with the residency reason: %+v", last)
+	}
+	if sent := engine.Snapshot().Totals.Sent; sent.Packets != 0 || sent.Bytes != 0 {
+		t.Fatalf("expired packet consumed send accounting: %+v", sent)
+	}
+
+	// The newer packet in the same class is still eligible and is sent next.
+	step(t, engine, control.Sent)
+	snapshot := engine.Snapshot()
+	if err := snapshot.Audit(); err != nil {
+		t.Fatalf("audit: %v", err)
+	}
+	if dropped := snapshot.Totals.Dropped[queues.ResidencyExpired]; dropped.Packets != 1 {
+		t.Fatalf("expiry not counted in the network ledger: %+v", snapshot.Totals.Dropped)
+	}
+	if sent := snapshot.Totals.Sent; sent.Packets != 1 {
+		t.Fatalf("fresh packet send accounting: %+v", sent)
+	}
+	sentEvent := engine.History(0, 100)
+	sentLast := sentEvent.Events[sentEvent.Latest-1]
+	if sentLast.Kind != control.EventSend || sentLast.Packet == nil || sentLast.Packet.QueueID != fresh.QueueID {
+		t.Fatalf("newer packet was not the one sent: %+v", sentLast)
+	}
+}
+
+func TestRetryBackoffDeadlineExpiresBeforeResend(t *testing.T) {
+	initial := baseline(t)
+	for i := range initial.Classes {
+		if initial.Classes[i].Name == "bulk" {
+			initial.Classes[i].Queue.MaxResidencyMS = 20
+		}
+	}
+	start := time.Unix(1, 0)
+	clock := pacer.NewManualClock(start)
+	calls := 0
+	retryOnce := func(_ context.Context, packet classify.PacketEnvelope) link.LinkFeedback {
+		calls++
+		if calls == 1 {
+			return link.LinkFeedback{Status: link.Retryable, Reason: "write-timeout", At: clock.Now()}
+		}
+		return link.LinkFeedback{Status: link.Accepted, Bytes: packet.Size(), At: clock.Now()}
+	}
+	engine, err := control.NewEngine(initial, clock, link.SendFunc(retryOnce), control.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitted := add(t, engine, packet("mixed", 0, 1))
+	if admitted.Match.Class.Name != "bulk" {
+		t.Fatalf("unexpected class: %+v", admitted.Match)
+	}
+	step(t, engine, control.Retried)
+	if _, err := clock.Advance(100 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	step(t, engine, control.Dropped)
+	history := engine.History(0, 100)
+	last := history.Events[history.Latest-1]
+	if last.Kind != control.EventDrop || last.Reason != string(queues.ResidencyExpired) {
+		t.Fatalf("overdue retry did not expire: %+v", last)
+	}
+	if calls != 1 {
+		t.Fatalf("expired retry attempted a resend: %d transport calls", calls)
+	}
+	if err := engine.Snapshot().Audit(); err != nil {
+		t.Fatalf("audit: %v", err)
+	}
+}
+
+func TestFullQueueAndExpiryUseSeparateLedgerReasons(t *testing.T) {
+	initial := baseline(t)
+	for i := range initial.Classes {
+		if initial.Classes[i].Name == "voice" {
+			initial.Classes[i].Queue.Limits.Packets = 1
+			initial.Classes[i].Queue.Overflow = queues.DropTail
+			initial.Classes[i].Queue.MaxResidencyMS = 1000
+		}
+	}
+	start := time.Unix(1, 0)
+	clock := pacer.NewManualClock(start)
+	engine, err := control.NewEngine(initial, clock, link.SendFunc(acceptInMemory), control.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	add(t, engine, packet("voice", 14, 1))
+	rejected, err := engine.Admit(packet("voice", 14, 2))
+	if err != nil || rejected.Reason != queues.ClassLimit {
+		t.Fatalf("full queue did not reject: %+v %v", rejected, err)
+	}
+	if _, err := clock.Advance(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	step(t, engine, control.Dropped)
+	snapshot := engine.Snapshot()
+	if err := snapshot.Audit(); err != nil {
+		t.Fatalf("audit: %v", err)
+	}
+	if full := snapshot.Totals.Dropped[queues.ClassLimit]; full.Packets != 1 {
+		t.Fatalf("full-queue rejection not counted: %+v", snapshot.Totals.Dropped)
+	}
+	if expired := snapshot.Totals.Dropped[queues.ResidencyExpired]; expired.Packets != 1 {
+		t.Fatalf("expiry not counted separately: %+v", snapshot.Totals.Dropped)
+	}
+	if len(snapshot.Totals.Dropped) != 2 {
+		t.Fatalf("unexpected drop reasons: %+v", snapshot.Totals.Dropped)
+	}
+}
+
+func TestResidencyConfigValidationAndCanonicalRoundTrip(t *testing.T) {
+	config := baseline(t)
+	for i := range config.Classes {
+		if config.Classes[i].Name == "voice" {
+			config.Classes[i].Queue.MaxResidencyMS = 250
+		}
+	}
+	path := filepath.Join(t.TempDir(), "residency.json")
+	if err := control.SaveV1(path, config); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := control.LoadV1(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	voice := 0
+	for i, class := range loaded.Classes {
+		if class.Name == "voice" {
+			voice = i
+		}
+	}
+	if loaded.Classes[voice].Queue.MaxResidencyMS != 250 {
+		t.Fatalf("residency limit did not round trip: %+v", loaded.Classes[voice].Queue)
+	}
+	for _, bad := range []int{-1, queues.MaxResidencyLimit + 1} {
+		invalid := baseline(t)
+		invalid.Classes[0].Queue.MaxResidencyMS = bad
+		if err := invalid.Check(); err == nil {
+			t.Errorf("accepted invalid residency %d", bad)
+		}
+	}
+}
+
+func TestReplayExpiresAcrossPausedManualClock(t *testing.T) {
+	config := baseline(t)
+	for i := range config.Classes {
+		if config.Classes[i].Name == "voice" {
+			config.Classes[i].Queue.MaxResidencyMS = 500
+		}
+	}
+	start := time.Unix(1, 0)
+	clock := pacer.NewManualClock(start)
+	engine, err := control.NewEngine(config, clock, link.SendFunc(acceptInMemory), control.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scenario := control.Scenario{
+		Version: 1,
+		Start:   start,
+		Actions: []control.Action{
+			{Kind: control.ActionAdmit, First: 0, Count: 1},
+			{Kind: control.ActionPause},
+			{Kind: control.ActionAdvance, Millis: 3000},
+			{Kind: control.ActionResume},
+			{Kind: control.ActionPump, Budget: 10},
+		},
+	}
+	report, err := control.Replay(context.Background(), engine, clock, scenario, []classify.PacketEnvelope{packet("voice", 14, 1)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := report.Actions[4].Outcomes; got[control.Dropped] != 1 || got[control.Sent] != 0 {
+		t.Fatalf("paused deadline was not retired on resume: %+v", got)
+	}
+	if report.Final.Backlog.Packets != 0 || report.Final.Totals.Sent.Packets != 0 ||
+		report.Final.Totals.Dropped[queues.ResidencyExpired].Packets != 1 {
+		t.Fatalf("manual-clock expiry accounting: backlog=%+v totals=%+v", report.Final.Backlog, report.Final.Totals)
+	}
+	if err := report.Final.Audit(); err != nil {
+		t.Fatalf("audit: %v", err)
+	}
+}
+
 func TestCheckpointWindowRoundTrip(t *testing.T) {
 	start := time.Unix(1, 0)
 	clock := pacer.NewManualClock(start)

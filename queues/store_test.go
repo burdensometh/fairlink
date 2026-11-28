@@ -51,6 +51,70 @@ func TestEvictionIsAtomicAcrossClassAndGlobalLimits(t *testing.T) {
 	}
 }
 
+func TestResidencyExpiryRemovesOnlyPastDeadlineHeads(t *testing.T) {
+	policy := Policy{Limits: Limits{Packets: 8, Bytes: 1000}, Overflow: DropTail, MaxResidencyMS: 100}
+	q, err := New(Limits{Packets: 16, Bytes: 2000}, map[string]Policy{"a": policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	match := classify.Match{Class: classify.FlowClass{Name: "a"}, Generation: 1}
+	start := time.Unix(1, 0)
+	enqueue := func(seq uint64, at time.Time) uint64 {
+		t.Helper()
+		verdict, err := q.Enqueue(classify.PacketEnvelope{Flow: "f", Sequence: seq, Body: []byte{1}}, match, at)
+		if err != nil || verdict.Reason != Admitted {
+			t.Fatalf("enqueue %d: %+v %v", seq, verdict, err)
+		}
+		return verdict.ID
+	}
+
+	old := enqueue(1, start)
+	middle := enqueue(2, start.Add(50*time.Millisecond))
+	fresh := enqueue(3, start.Add(150*time.Millisecond))
+
+	// The deadline is inclusive: at exactly 100ms the first packet expires.
+	expired := q.Expire(start.Add(100 * time.Millisecond))
+	if len(expired) != 1 || expired[0].ID != old {
+		t.Fatalf("expected only the oldest packet to expire: %+v", expired)
+	}
+	if front, _ := q.Peek("a"); front.ID != middle {
+		t.Fatalf("expiry consumed a newer packet: %+v", front)
+	}
+	if q.Depth() != (Depth{Packets: 2, Bytes: 2 * (classify.HeaderBytes + 1 + 1)}) {
+		t.Fatalf("depth after expiry: %+v", q.Depth())
+	}
+
+	// Advancing crosses the second packet's deadline but not the newest one.
+	if expired = q.Expire(start.Add(175 * time.Millisecond)); len(expired) != 1 || expired[0].ID != middle {
+		t.Fatalf("second expiry: %+v", expired)
+	}
+	if front, _ := q.Peek("a"); front.ID != fresh {
+		t.Fatalf("newest packet lost: %+v", front)
+	}
+	if next := q.NextExpiry(start.Add(175 * time.Millisecond)); !next.Equal(start.Add(250 * time.Millisecond)) {
+		t.Fatalf("next expiry: %s", next)
+	}
+}
+
+func TestResidencyUnlimitedKeepsPackets(t *testing.T) {
+	policy := Policy{Limits: Limits{Packets: 8, Bytes: 1000}, Overflow: DropTail}
+	q, err := New(Limits{Packets: 16, Bytes: 2000}, map[string]Policy{"a": policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	match := classify.Match{Class: classify.FlowClass{Name: "a"}, Generation: 1}
+	start := time.Unix(1, 0)
+	if _, err := q.Enqueue(classify.PacketEnvelope{Flow: "f", Sequence: 1}, match, start); err != nil {
+		t.Fatal(err)
+	}
+	if expired := q.Expire(start.Add(24 * time.Hour)); len(expired) != 0 {
+		t.Fatalf("unlimited queue expired packets: %+v", expired)
+	}
+	if next := q.NextExpiry(start); !next.IsZero() {
+		t.Fatalf("unlimited queue reported a deadline: %s", next)
+	}
+}
+
 func TestRetryPreservesOrderAndReloadChecksBacklog(t *testing.T) {
 	policy := Policy{Limits: Limits{Packets: 1, Bytes: 100}, Overflow: Backpressure}
 	global := Limits{Packets: 2, Bytes: 200}

@@ -47,11 +47,26 @@ func (e *Engine) step(ctx context.Context) (StepResult, error) {
 	}
 
 	now := e.clock.Now()
+	expired := e.queues.Expire(now)
+	if len(expired) != 0 {
+		// An expired packet is retired at the next processable instant and is
+		// reported on its own, before the scheduler is consulted, so it never
+		// consumes a send turn or rate allowance.
+		for _, slot := range expired {
+			e.recordDrop(slot, now, e.lastRound.Number, queues.ResidencyExpired, nil)
+		}
+		e.notifyAdmissions()
+		return StepResult{Outcome: Dropped, WakeAt: e.queues.NextExpiry(now)}, nil
+	}
+
 	selection, round, err := e.scheduler.Choose(e.queues, e.ledger, now)
 	e.roundTotals.record(round)
 	e.lastRound = round
 	result := StepResult{Outcome: Idle, WakeAt: round.WakeAt, Round: &round}
 	if err != nil || selection == nil {
+		if next := e.queues.NextExpiry(now); !next.IsZero() && (result.WakeAt.IsZero() || next.Before(result.WakeAt)) {
+			result.WakeAt = next
+		}
 		return result, err
 	}
 	slot := selection.Slot

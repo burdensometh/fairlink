@@ -36,6 +36,12 @@ type classQueue struct {
 // Store is owned by the engine's serialization lock.
 type Store struct {
 	classes map[string]*classQueue
+	// names keeps class iteration in sorted order so expiry and snapshots are
+	// deterministic.
+	names []string
+	// bounded is set when at least one class has a residency limit, so the
+	// dispatch path can skip expiry work entirely for unlimited queues.
+	bounded bool
 	global  Limits
 	nextID  uint64
 	packets int
@@ -160,6 +166,57 @@ func (s *Store) Pending(name string) bool {
 	return queue != nil && queue.ring.count != 0
 }
 
+// Expire removes every queued packet whose class residency deadline has been
+// reached at now. Deadlines are measured from admission, and within a queue
+// they are non-decreasing because every resident packet shares its class's
+// current policy, so only a prefix can be stale.
+func (s *Store) Expire(now time.Time) []QueueSlot {
+	if !s.bounded {
+		return nil
+	}
+	var expired []QueueSlot
+	for _, name := range s.names {
+		queue := s.classes[name]
+		if queue == nil || queue.policy.MaxResidencyMS <= 0 {
+			continue
+		}
+		for queue.ring.count != 0 {
+			head, _ := queue.ring.front()
+			if !queue.policy.expired(head.QueuedAt, now) {
+				break
+			}
+			expired = append(expired, s.removeFront(queue))
+		}
+	}
+	return expired
+}
+
+// NextExpiry reports the earliest pending residency deadline after now.
+func (s *Store) NextExpiry(now time.Time) time.Time {
+	if !s.bounded {
+		return time.Time{}
+	}
+	var next time.Time
+	for _, name := range s.names {
+		queue := s.classes[name]
+		if queue == nil || queue.policy.MaxResidencyMS <= 0 {
+			continue
+		}
+		head, found := queue.ring.front()
+		if !found {
+			continue
+		}
+		deadline, bounded := queue.policy.Deadline(head.QueuedAt)
+		if !bounded || !deadline.After(now) {
+			continue
+		}
+		if next.IsZero() || deadline.Before(next) {
+			next = deadline
+		}
+	}
+	return next
+}
+
 func (s *Store) CanReconfigure(global Limits, policies map[string]Policy) error {
 	if err := global.Validate(); err != nil {
 		return err
@@ -213,6 +270,15 @@ func (s *Store) Reconfigure(global Limits, policies map[string]Policy) error {
 		}
 		queue.policy = policy
 	}
+	s.names = s.names[:0]
+	s.bounded = false
+	for name, queue := range s.classes {
+		s.names = append(s.names, name)
+		if queue.policy.MaxResidencyMS > 0 {
+			s.bounded = true
+		}
+	}
+	sort.Strings(s.names)
 	s.global = global
 	return nil
 }

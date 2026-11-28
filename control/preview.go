@@ -43,8 +43,21 @@ type transition struct {
 
 // PreviewFixture applies the configured selectors to each wire record.
 // Oversized counts cover admission's fixed byte limits. Pressure from
-// competing traffic remains a property of the running queue.
+// competing traffic remains a property of the running queue. Wire fixtures
+// carry no ingress identity, so this is equivalent to PreviewIngress with an
+// empty ingress name.
 func PreviewFixture(config Config, previous *Config, packets []classify.PacketEnvelope) (Preview, error) {
+	return PreviewIngress(config, previous, packets, "")
+}
+
+// PreviewIngress previews frames as if every one arrived on the named local
+// listener. The name is matched exactly as the service sets it at admission,
+// so the same ingress name and frame resolve to the same rule in preview and
+// in the running engine.
+func PreviewIngress(config Config, previous *Config, packets []classify.PacketEnvelope, ingress string) (Preview, error) {
+	if ingress != "" && !classify.ValidName(ingress) {
+		return Preview{}, fmt.Errorf("invalid ingress name %q", ingress)
+	}
 	active, err := config.compile(1)
 	if err != nil {
 		return Preview{}, fmt.Errorf("preview config: %w", err)
@@ -63,6 +76,7 @@ func PreviewFixture(config Config, previous *Config, packets []classify.PacketEn
 		if err := packet.Validate(); err != nil {
 			return Preview{}, fmt.Errorf("fixture packet %d: %w", index+1, err)
 		}
+		packet.Ingress = ingress
 		match := active.table.Lookup(packet)
 		key := routeKey{class: match.Class.Name, rule: match.Rule}
 		route, found := routes[key]

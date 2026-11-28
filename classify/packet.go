@@ -19,6 +19,10 @@ type PacketEnvelope struct {
 	Sequence uint64
 	Mark     Mark
 	Body     []byte
+	// Ingress identifies the local listener that received the datagram. It is
+	// out-of-band metadata: the v1 wire header never carries it, and the
+	// service assigns it from the bound listener alone.
+	Ingress string
 }
 
 // Size is the number of bytes charged to the shaper, including the Fairlink
@@ -51,6 +55,9 @@ func (p PacketEnvelope) Validate() error {
 	if p.Mark > MaxMark {
 		return fmt.Errorf("invalid flow mark %d", p.Mark)
 	}
+	if p.Ingress != "" && !ValidName(p.Ingress) {
+		return fmt.Errorf("invalid ingress name %q", p.Ingress)
+	}
 	if len(p.Body) > MaxBodyBytes {
 		return fmt.Errorf("invalid datagram size %d", p.Size())
 	}
@@ -81,13 +88,14 @@ func (c FlowClass) Validate() error {
 }
 
 type Rule struct {
-	Prefix string `json:"prefix,omitempty"`
-	Mark   *Mark  `json:"mark,omitempty"`
-	Class  string `json:"class"`
+	Prefix  string `json:"prefix,omitempty"`
+	Mark    *Mark  `json:"mark,omitempty"`
+	Ingress string `json:"ingress,omitempty"`
+	Class   string `json:"class"`
 }
 
 func (r Rule) validate() error {
-	if r.Prefix == "" && r.Mark == nil {
+	if r.Prefix == "" && r.Mark == nil && r.Ingress == "" {
 		return fmt.Errorf("rule for %q has no selector", r.Class)
 	}
 	if r.Prefix != "" && !ValidName(r.Prefix) {
@@ -96,12 +104,16 @@ func (r Rule) validate() error {
 	if r.Mark != nil && *r.Mark > MaxMark {
 		return fmt.Errorf("invalid rule mark %d", *r.Mark)
 	}
+	if r.Ingress != "" && !ValidName(r.Ingress) {
+		return fmt.Errorf("invalid rule ingress %q", r.Ingress)
+	}
 	return nil
 }
 
 func (r Rule) matches(p PacketEnvelope) bool {
 	return (r.Prefix == "" || strings.HasPrefix(p.Flow, r.Prefix)) &&
-		(r.Mark == nil || *r.Mark == p.Mark)
+		(r.Mark == nil || *r.Mark == p.Mark) &&
+		(r.Ingress == "" || r.Ingress == p.Ingress)
 }
 
 type Match struct {

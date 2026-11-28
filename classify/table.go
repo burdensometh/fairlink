@@ -41,8 +41,9 @@ func Compile(generation uint64, classes []FlowClass, rules []Rule, fallback stri
 	}
 
 	type selector struct {
-		prefix string
-		mark   int
+		prefix  string
+		mark    int
+		ingress string
 	}
 	seen := make(map[selector]struct{}, len(rules))
 	storedRules := make([]compiledRule, len(rules))
@@ -54,7 +55,7 @@ func Compile(generation uint64, classes []FlowClass, rules []Rule, fallback stri
 		if !found {
 			return nil, fmt.Errorf("rule %d targets unknown class %q", i, rule.Class)
 		}
-		key := selector{prefix: rule.Prefix, mark: -1}
+		key := selector{prefix: rule.Prefix, mark: -1, ingress: rule.Ingress}
 		if rule.Mark != nil {
 			mark := *rule.Mark
 			key.mark = int(mark)

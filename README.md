@@ -24,7 +24,7 @@ bin/fairlink serve -config configs/v1.json -ingress 127.0.0.1:31320 \
 bin/fairlink inject -to 127.0.0.1:31320 -frames fixtures/traffic-v1.hex -spacing 250ms
 ```
 
-Port zero selects an ephemeral listener port. Both commands support `-ready-file`. Set `-expect` to zero for a duration-based probe. Pass `-frames output.hex` to the probe to retain a capture in v1 wire-fixture form. The process names use numeric loopback literals, including bracketed IPv6. A graceful service shutdown closes admission and waits up to `-drain-timeout` for the existing backlog. A paused service can finish with queued packets and a nonzero exit.
+Port zero selects an ephemeral listener port. Repeat `-ingress` to open several local listeners; name each one as `NAME=ADDRESS` so classifiers can select on it. A single unnamed `-ingress` keeps the original behavior. Both commands support `-ready-file`. Set `-expect` to zero for a duration-based probe. Pass `-frames output.hex` to the probe to retain a capture in v1 wire-fixture form. The process names use numeric loopback literals, including bracketed IPv6. A graceful service shutdown closes admission and waits up to `-drain-timeout` for the existing backlog. A paused service can finish with queued packets and a nonzero exit.
 
 ## Data path
 
@@ -37,7 +37,9 @@ Port zero selects an ephemeral listener port. Both commands support `-ready-file
 | `link` | `UDPReader.Read`, `UDPWriter.Send`, `Capture` |
 | `control` | `OpenService`, `Engine.Admit`, `Run`, `Step`, `Reload`, `Snapshot` |
 
-Ingress validates the wire header before classification. Rules match in file order and may test a flow prefix, a mark, or both. The first matching rule wins, with the default class used when no rule matches. Each queued packet holds its admission generation, class, group, priority, and queue ID.
+Ingress validates the wire header before classification. Rules match in file order and may test a flow prefix, a mark, an ingress name, or any combination. The first matching rule wins, with the default class used when no rule matches. Each queued packet holds its admission generation, class, group, priority, and queue ID.
+
+The ingress name is out-of-band metadata assigned by the receiving listener; the v1 wire header never carries it. Two explicitly named listeners therefore classify identical frames independently, and preview with `-ingress NAME` resolves the same rule the engine would apply at admission. An unnamed listener leaves the name empty, so ingress selectors never match and legacy configurations behave as before.
 
 The queue enforces packet and byte limits at both class and root scope. Drop-tail rejects the arrival. Drop-head evaluates the entire eviction first and can evict only from the arriving class. Bounded backpressure waits in the service ingress loop. Waiting admissions classify again if a configuration changes before they join a queue. UDP producers can independently lose traffic upstream of Fairlink, for example if the OS receive buffer fills during the wait.
 
@@ -58,6 +60,7 @@ Use the numeric HTTP address printed by the service. Mutations require `X-Fairli
 | `GET /v1/events?after=0&limit=100` | Bounded event history in cursor order |
 | `GET /v1/config` | Active v1 rules, limits and rates |
 | `GET /v1/classify?flow=voice-1&mark=10` | Rule trace and classification generation for this input |
+| `GET /v1/classify?flow=voice-1&mark=10&ingress=edge-a` | Rule trace including the ingress selector |
 | `PUT /v1/config` | Validate and activate a complete v1 configuration |
 | `POST /v1/pause`, `POST /v1/resume` | Suspend and resume scheduling |
 
@@ -76,7 +79,7 @@ Snapshot receive and loss counters describe datagrams handled by Fairlink. Malfo
 
 ## Persistent v1 formats
 
-- **QoS JSON.** `configs/v1.json` and `configs/v1-slower.json` exercise ordered selectors, a default, queue policy, root/group/class budgets, priority, quanta, and retry timings. `fairlink config -file INPUT -write OUTPUT` validates, canonicalizes and atomically replaces a file. A running service applies reloads to memory.
+- **QoS JSON.** `configs/v1.json` and `configs/v1-slower.json` exercise ordered selectors, a default, queue policy, root/group/class budgets, priority, quanta, and retry timings. `configs/v1-ingress.json` mixes `ingress` selectors with mark and prefix selectors. `fairlink config -file INPUT -write OUTPUT` validates, canonicalizes and atomically replaces a file. A running service applies reloads to memory. A rule with `prefix`, `mark` and `ingress` matches only when every present selector matches; the selector triple must be unique.
 - **Wire datagram.** The 16-byte header starts with ASCII `FLNK`, followed by a version byte of 1, flow-name length, mark, a zero reserved byte, and an unsigned 64-bit network-order sequence. The flow name and payload follow consecutively. The frame is the UDP payload. Its total size determines pacing and queue byte accounting.
 - **Wire fixture.** The first line of `fixtures/*.hex` is `fairlink-frames-v1`. Each subsequent data line is one complete frame in hex. The committed fixture files can be regenerated from the adjacent v1 traffic plans or written by an independent receive probe.
 - **Measurement JSON.** `fairlink checkpoint` saves consistent status as version 1; two checkpoints for the same run can be read back to compute a measurement window. A checkpoint is a historical count and observation of queue depths. Live packet and retry state is in memory.
@@ -86,6 +89,7 @@ bin/fairlink fixture -plan fixtures/traffic-plan-v1.json -write /tmp/fairlink-tr
 bin/fairlink fixture -frames /tmp/fairlink-traffic.hex
 bin/fairlink preview -config configs/v1-slower.json -previous configs/v1.json \
   -frames fixtures/change-v1.hex
+bin/fairlink preview -config configs/v1-ingress.json -frames fixtures/traffic-v1.hex -ingress edge-a
 bin/fairlink verify -history var/demo/live/history.json -probe var/demo/live/probe.json
 ```
 

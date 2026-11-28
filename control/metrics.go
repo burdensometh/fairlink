@@ -147,6 +147,7 @@ type PacketEvent struct {
 	Group       string            `json:"group"`
 	Priority    classify.Priority `json:"priority"`
 	Mark        uint8             `json:"mark"`
+	Ingress     string            `json:"ingress,omitempty"`
 	Digest      string            `json:"payload_sha256,omitempty"`
 	Sequence    uint64            `json:"sequence"`
 	Flow        string            `json:"flow"`
@@ -166,7 +167,8 @@ func (e *Engine) packetEvent(now time.Time, kind EventKind, slot queues.QueueSlo
 		Packet: &PacketEvent{
 			QueueID: slot.ID, Round: round, Class: slot.Match.Class.Name,
 			Group: slot.Match.Class.Group, Priority: slot.Match.Class.Priority,
-			Mark: uint8(slot.Packet.Mark), Digest: digest, Sequence: slot.Packet.Sequence, Flow: slot.Packet.Flow, Bytes: slot.Packet.Size(),
+			Mark: uint8(slot.Packet.Mark), Ingress: slot.Packet.Ingress,
+			Digest: digest, Sequence: slot.Packet.Sequence, Flow: slot.Packet.Flow, Bytes: slot.Packet.Size(),
 			Attempt: slot.Attempts, QueuedForNS: max(0, now.Sub(slot.QueuedAt).Nanoseconds()),
 		},
 	})

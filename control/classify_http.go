@@ -50,6 +50,11 @@ func readFlowQuery(query url.Values) (classify.PacketEnvelope, error) {
 		switch key {
 		case "flow":
 			packet.Flow = values[0]
+		case "ingress":
+			if !classify.ValidName(values[0]) {
+				return packet, fmt.Errorf("invalid ingress name %q", values[0])
+			}
+			packet.Ingress = values[0]
 		case "mark":
 			mark, err := strconv.ParseUint(values[0], 10, 8)
 			if err != nil || mark > classify.MaxMark {

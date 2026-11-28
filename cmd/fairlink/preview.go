@@ -14,6 +14,7 @@ func previewCommand(args []string, stdout, stderr io.Writer) error {
 	configPath := flags.String("config", "configs/v1.json", "v1 configuration to use")
 	previousPath := flags.String("previous", "", "compare selectors with this v1 configuration")
 	frames := flags.String("frames", "", "v1 wire fixture to classify")
+	ingress := flags.String("ingress", "", "classify frames as arriving on this named local listener")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -39,7 +40,7 @@ func previewCommand(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	report, err := control.PreviewFixture(config, previous, packets)
+	report, err := control.PreviewIngress(config, previous, packets, *ingress)
 	if err != nil {
 		return err
 	}

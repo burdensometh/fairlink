@@ -23,7 +23,7 @@ const usage = `Usage: fairlink <command> [options]
   config  Check or rewrite a version 1 QoS configuration
   verify  Compare send history with a separate probe report
   preview  Classify a v1 wire fixture with one or two configs
-  checkpoint  Save v1 metrics or compare two readings
+  checkpoint  Save v2 metrics, upgrade v1 checkpoints, or compare two readings
   fixture  Produce or inspect v1 wire fixtures
 `
 

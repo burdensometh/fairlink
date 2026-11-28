@@ -79,7 +79,9 @@ Snapshot receive and loss counters describe datagrams handled by Fairlink. Malfo
 - **QoS JSON.** `configs/v1.json` and `configs/v1-slower.json` exercise ordered selectors, a default, queue policy, root/group/class budgets, priority, quanta, and retry timings. `fairlink config -file INPUT -write OUTPUT` validates, canonicalizes and atomically replaces a file. A running service applies reloads to memory.
 - **Wire datagram.** The 16-byte header starts with ASCII `FLNK`, followed by a version byte of 1, flow-name length, mark, a zero reserved byte, and an unsigned 64-bit network-order sequence. The flow name and payload follow consecutively. The frame is the UDP payload. Its total size determines pacing and queue byte accounting.
 - **Wire fixture.** The first line of `fixtures/*.hex` is `fairlink-frames-v1`. Each subsequent data line is one complete frame in hex. The committed fixture files can be regenerated from the adjacent v1 traffic plans or written by an independent receive probe.
-- **Measurement JSON.** `fairlink checkpoint` saves consistent status as version 1; two checkpoints for the same run can be read back to compute a measurement window. A checkpoint is a historical count and observation of queue depths. Live packet and retry state is in memory.
+- **Measurement JSON.** `fairlink checkpoint` saves consistent status as version 2; two checkpoints for the same run can be read back to compute a measurement window. A checkpoint is a historical count and observation of queue depths. Live packet and retry state is in memory.
+- **Run instance identity.** Every service process mints a random `instance` identifier when it starts. Version 2 checkpoints carry it, alongside an `instance_id` field in each raw status snapshot. The identity is constant for the life of the process, so restarting the service yields a different value. A window between two checkpoints whose instances are known to differ is refused outright: even when event cursors advance and every counter moves in the expected direction, the readings come from two restarted processes and cannot be stitched into one throughput window.
+- **Legacy version 1 checkpoints.** Old files have no instance field and remain readable. Pairing two identity-unknown checkpoints (or a legacy checkpoint with a version 2 one) requires an explicit `-group LABEL` matching the shared run label; the arithmetic is the same window calculation as before, but the result reports `"identity_confirmed": false` plus an `identity_note` explaining the uncertainty. `fairlink checkpoint -convert OLD.json -write NEW.json` upgrades a legacy file to version 2 after its conservation audit passes. The converted record still has an empty instance, because the original process identity cannot be reconstructed. The source is fully validated first and replacement is atomic, so a failed or interrupted conversion leaves the original file untouched.
 
 ```sh
 bin/fairlink fixture -plan fixtures/traffic-plan-v1.json -write /tmp/fairlink-traffic.hex
@@ -87,6 +89,14 @@ bin/fairlink fixture -frames /tmp/fairlink-traffic.hex
 bin/fairlink preview -config configs/v1-slower.json -previous configs/v1.json \
   -frames fixtures/change-v1.hex
 bin/fairlink verify -history var/demo/live/history.json -probe var/demo/live/probe.json
+bin/fairlink checkpoint -status var/demo/live/status.json -run live-demo \
+  -write var/demo/live/after-v2.json
+bin/fairlink checkpoint -before var/demo/live/before-v2.json \
+  -after var/demo/live/after-v2.json
+bin/fairlink checkpoint -convert var/legacy/before-v1.json \
+  -write var/legacy/before-v2.json
+bin/fairlink checkpoint -before var/legacy/before-v2.json \
+  -after var/demo/live/after-v2.json -group live-demo
 ```
 
 The deterministic replay supports `admit`, `advance`, `pump`, `drain`, `pause`, `resume`, and `reload`. `pump` dispatches at the current instant until held or paced. `drain` advances to future scheduler wake times within a work and virtual-time limit. The replay's model timestamps follow the manual clock. The separate receiver timestamps remain wall time.

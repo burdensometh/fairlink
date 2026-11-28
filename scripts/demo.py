@@ -156,9 +156,44 @@ def live_demo(fairlink, probe, out):
     require(report["receive_span_ns"] >= 250_000_000, "live pacing span was too short")
     for prefix, snapshot in [("before", "empty.json"), ("after", "status.json")]:
         invoke([fairlink, "checkpoint", "-status", out / snapshot, "-run", "live-demo",
-                "-write", out / f"{prefix}-v1.json"], out, f"save-{prefix}")
-    invoke([fairlink, "checkpoint", "-before", out / "before-v1.json", "-after", out / "after-v1.json"], out, "window")
+                "-write", out / f"{prefix}-v2.json"], out, f"save-{prefix}")
+    window_path = invoke([fairlink, "checkpoint", "-before", out / "before-v2.json",
+                          "-after", out / "after-v2.json"], out, "window")
+    window = load(window_path)
+    require(window["identity_confirmed"] and window["instance"] != "", "v2 window lost instance identity")
+    require(window["traffic"]["sent"]["packets"] == 11, "v2 window counted the wrong traffic")
+    demonstrate_legacy_grouping(fairlink, out, window["instance"])
     return report
+
+
+def demonstrate_legacy_grouping(fairlink, out, live_instance):
+    """Historical v1 samples still window via explicit grouping, marked uncertain."""
+    # Emulate a checkpoint produced before instance identity existed: strip the
+    # version 2 envelope down to the historical v1 shape.
+    source = load(out / "before-v2.json")
+    legacy_v1 = {"version": 1, "run": source["run"], "snapshot": source["snapshot"]}
+    save(out / "before-legacy.json", legacy_v1)
+
+    ungrouped = subprocess.run(
+        [fairlink, "checkpoint", "-before", out / "before-legacy.json", "-after", out / "after-v2.json"],
+        cwd=ROOT, capture_output=True, text=True, timeout=20, check=False)
+    require(ungrouped.returncode != 0 and "instance identity unknown" in ungrouped.stderr,
+            "identity-unknown pairing was accepted without an explicit group")
+    grouped_path = invoke([
+        fairlink, "checkpoint", "-before", out / "before-legacy.json",
+        "-after", out / "after-v2.json", "-group", "live-demo",
+    ], out, "window-legacy-group")
+    grouped = load(grouped_path)
+    require(not grouped["identity_confirmed"] and grouped["identity_note"] != "",
+            "grouped legacy window did not declare its uncertainty")
+    require(grouped["instance"] == live_instance, "grouped window dropped the one known instance")
+
+    upgraded_path = out / "before-upgraded.json"
+    invoke([fairlink, "checkpoint", "-convert", out / "before-legacy.json",
+            "-write", upgraded_path], out, "upgrade")
+    upgraded = load(upgraded_path)
+    require(upgraded["version"] == 2 and upgraded.get("instance", "") == "",
+            "legacy upgrade must stay explicitly identity-unknown")
 
 
 def manual_demo(fairlink, probe, out):

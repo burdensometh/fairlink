@@ -101,6 +101,7 @@ func (t *RoundTotals) record(round scheduler.SchedulerRound) {
 
 type Snapshot struct {
 	At            time.Time                 `json:"at"`
+	InstanceID    string                    `json:"instance_id,omitempty"`
 	Generation    uint64                    `json:"generation"`
 	Paused        bool                      `json:"paused"`
 	AdmissionOpen bool                      `json:"admission_open"`
@@ -242,7 +243,7 @@ func (e *Engine) Snapshot() Snapshot {
 		lastRound = &copy
 	}
 	return Snapshot{
-		At: now, Generation: e.generation, Paused: e.ledger.Paused(), AdmissionOpen: e.admissionOpen,
+		At: now, InstanceID: e.instance, Generation: e.generation, Paused: e.ledger.Paused(), AdmissionOpen: e.admissionOpen,
 		Totals: e.totals.clone(), Retired: e.retired.clone(), Malformed: e.malformed, Waiting: e.waiting,
 		Backlog: e.queues.Depth(), Queues: e.queues.Snapshot(now), Classes: classes,
 		Ledger: e.ledger.Snapshot(now), Scheduler: e.scheduler.Snapshot(), Rounds: e.roundTotals,

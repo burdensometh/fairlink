@@ -15,6 +15,11 @@ func (s Snapshot) Audit() error {
 	if s.Generation == 0 || s.At.IsZero() || s.Waiting < 0 || !validDepth(s.Backlog) {
 		problems = errors.Join(problems, errors.New("invalid snapshot metadata"))
 	}
+	// A missing identity is allowed for historical v1 snapshots, but a present
+	// one must be well formed so it can safely distinguish process instances.
+	if s.InstanceID != "" && !ValidInstanceID(s.InstanceID) {
+		problems = errors.Join(problems, fmt.Errorf("invalid instance identity %q", s.InstanceID))
+	}
 	depths := make(map[string]queues.Depth, len(s.Queues))
 	backlog := queues.Depth{}
 	for _, queue := range s.Queues {
